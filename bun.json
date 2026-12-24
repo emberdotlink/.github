@@ -1,0 +1,40 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Bun toolchain tracking across GitHub Actions workflows, Dockerfiles, and @types/bun",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track Bun version pinned in GitHub Actions workflows",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "bun-version:\\s*[\"']?(?<currentValue>\\d+\\.\\d+\\.\\d+)[\"']?"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "oven-sh/bun",
+      "extractVersionTemplate": "^bun-v(?<version>.*)$",
+      "versioningTemplate": "semver"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Group non-major Bun toolchain updates across CI, Dockerfile, and @types/bun on Mondays",
+      "matchPackageNames": [
+        "oven-sh/bun",
+        "oven/bun",
+        "@types/bun"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "pin",
+        "digest"
+      ],
+      "groupName": "bun",
+      "schedule": [
+        "before 6am on monday"
+      ]
+    }
+  ]
+}
