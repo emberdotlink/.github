@@ -1,0 +1,49 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Pulumi CLI + SDK and npm dependency grouping for TypeScript IaC repositories",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track Pulumi CLI version pinned in GitHub Actions workflows",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "pulumi-version:\\s*[\"']?(?<currentValue>\\d+\\.\\d+\\.\\d+)[\"']?"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "pulumi/pulumi",
+      "extractVersionTemplate": "^v(?<version>.*)$",
+      "versioningTemplate": "semver"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Group non-major npm dependency updates on Mondays",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "pin",
+        "digest"
+      ],
+      "groupName": "npm",
+      "schedule": [
+        "before 6am on monday"
+      ]
+    },
+    {
+      "description": "Group Pulumi CLI and @pulumi/pulumi SDK updates together on Mondays",
+      "matchPackageNames": [
+        "pulumi/pulumi",
+        "@pulumi/pulumi"
+      ],
+      "groupName": "pulumi",
+      "schedule": [
+        "before 6am on monday"
+      ]
+    }
+  ]
+}

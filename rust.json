@@ -1,0 +1,48 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Rust toolchain and Cargo dependency grouping",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track Rust toolchain version pinned via rustup in GitHub Actions workflows",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "rustup (?:toolchain install|default) (?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "rust-lang/rust",
+      "versioningTemplate": "semver"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Group non-major Cargo dependency updates on Mondays",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "cargo",
+      "schedule": [
+        "before 6am on monday"
+      ]
+    },
+    {
+      "description": "Group Rust toolchain updates across CI, rust-toolchain.toml, and Dockerfiles on Mondays",
+      "matchPackageNames": [
+        "rust-lang/rust",
+        "rust",
+        "library/rust",
+        "docker.io/library/rust"
+      ],
+      "groupName": "rust-toolchain",
+      "schedule": [
+        "before 6am on monday"
+      ]
+    }
+  ]
+}
