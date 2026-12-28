@@ -1,0 +1,318 @@
+name: OCI ARM64 Publish (ECR)
+
+# Standardized native linux/arm64 OCI build, Amazon ECR OIDC push, and SLSA
+# provenance attestation workflow.
+# Zero QEMU, zero linux/amd64, least-privilege permissions (no packages: write).
+on:
+  workflow_call:
+    inputs:
+      repository:
+        description: "Target ECR repository name (e.g. ember/ember-daemon)"
+        required: true
+        type: string
+      aws_region:
+        description: "AWS region for OIDC assume-role and ECR"
+        required: false
+        type: string
+        default: "us-west-2"
+      context:
+        description: "Docker build context directory"
+        required: false
+        type: string
+        default: "."
+      dockerfile:
+        description: "Path to Dockerfile relative to repository root (or artifact root when context_artifact is set)"
+        required: false
+        type: string
+        default: "Dockerfile"
+      target:
+        description: "Optional multi-stage build target"
+        required: false
+        type: string
+        default: ""
+      build_args:
+        description: "Optional newline-separated KEY=VALUE build arguments"
+        required: false
+        type: string
+        default: ""
+      archive_subdir:
+        description: "Optional single subdir to pack into <subdir>.tar with dockerfile in a temp build context"
+        required: false
+        type: string
+        default: ""
+      context_artifact:
+        description: >-
+          Name of a same-run GitHub Actions artifact containing a pre-built Docker
+          build context. Mutually exclusive with archive_subdir and custom context;
+          dockerfile resolves relative to the artifact root. Prefer passing
+          context_artifact_id alongside or instead of context_artifact to pin the
+          exact upload ID.
+        required: false
+        type: string
+        default: ""
+      context_artifact_id:
+        description: >-
+          Numeric ID of a same-run GitHub Actions artifact containing a pre-built
+          Docker build context (takes precedence over context_artifact name to
+          prevent same-run artifact-name substitution).
+        required: false
+        type: string
+        default: ""
+      cache_scope:
+        description: "BuildKit GHA cache scope key (defaults to repository)"
+        required: false
+        type: string
+        default: ""
+      cache_mode:
+        description: >-
+          BuildKit GHA cache-to mode (min or max). On public repositories, default-branch
+          GHA cache layers are readable by fork PRs; pass only public base images and
+          non-secret build_args.
+        required: false
+        type: string
+        default: "max"
+      session_prefix:
+        description: "AWS STS role-session-name prefix"
+        required: false
+        type: string
+        default: "oci-arm64-publish"
+      timeout_minutes:
+        description: "Job timeout in minutes"
+        required: false
+        type: number
+        default: 45
+    secrets:
+      OCI_AWS_ROLE_ARN:
+        description: "Per-repo scoped AWS IAM OIDC role ARN for Amazon ECR push"
+        required: true
+    outputs:
+      digest:
+        description: "Immutable OCI manifest digest (sha256:...)"
+        value: ${{ jobs.publish.outputs.digest }}
+      image_ref:
+        description: "Immutable ECR image reference (<registry>/<repo>@sha256:...)"
+        value: ${{ jobs.publish.outputs.image_ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish linux/arm64 (${{ inputs.repository }})
+    # Defense-in-depth trigger/branch filter; the authoritative boundary is the
+    # AWS IAM OIDC trust policy pinning `sub` (default branch) and `job_workflow_ref`
+    # (exact 40-hex commit SHA of this workflow).
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      image_ref: ${{ steps.summary.outputs.image_ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate inputs and OIDC configuration
+        id: meta
+        env:
+          OCI_AWS_ROLE_ARN: ${{ secrets.OCI_AWS_ROLE_ARN }}
+          REPOSITORY: ${{ inputs.repository }}
+          AWS_REGION: ${{ inputs.aws_region }}
+          ARCHIVE_SUBDIR: ${{ inputs.archive_subdir }}
+          CONTEXT_ARTIFACT: ${{ inputs.context_artifact }}
+          CONTEXT_ARTIFACT_ID: ${{ inputs.context_artifact_id }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+          CACHE_SCOPE: ${{ inputs.cache_scope }}
+          CACHE_MODE: ${{ inputs.cache_mode }}
+          SESSION_PREFIX: ${{ inputs.session_prefix }}
+        run: |
+          set -euo pipefail
+          test -n "$OCI_AWS_ROLE_ARN" || { echo "::error::OCI_AWS_ROLE_ARN secret is required"; exit 1; }
+          [[ "$REPOSITORY" =~ ^[a-z0-9][a-z0-9._/-]*$ ]] || { echo "::error::invalid repository: $REPOSITORY"; exit 1; }
+          [[ "$AWS_REGION" =~ ^[a-z0-9-]+$ ]] || { echo "::error::invalid aws_region: $AWS_REGION"; exit 1; }
+          [[ "$SESSION_PREFIX" =~ ^[A-Za-z0-9+=,.@_-]+$ ]] && [ "${#SESSION_PREFIX}" -le 48 ] || { echo "::error::invalid session_prefix: $SESSION_PREFIX"; exit 1; }
+          [[ "$CONTEXT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$CONTEXT" != -* ]] && [[ "/$CONTEXT/" != *"/../"* ]] || { echo "::error::invalid context: $CONTEXT"; exit 1; }
+          [[ "$DOCKERFILE" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$DOCKERFILE" != -* ]] && [[ "/$DOCKERFILE/" != *"/../"* ]] || { echo "::error::invalid dockerfile: $DOCKERFILE"; exit 1; }
+          [[ "$CACHE_MODE" == "min" || "$CACHE_MODE" == "max" ]] || { echo "::error::invalid cache_mode (expected min or max): $CACHE_MODE"; exit 1; }
+          short_sha=$(git rev-parse --short=12 HEAD)
+          scope="${CACHE_SCOPE:-$REPOSITORY}"
+          scope="${scope//\//-}"
+          [[ "$scope" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::invalid cache_scope: $scope"; exit 1; }
+          artifact_dir=""
+          if [ -n "$CONTEXT_ARTIFACT" ] || [ -n "$CONTEXT_ARTIFACT_ID" ]; then
+            # context_artifact / context_artifact_id is mutually exclusive with archive_subdir and custom context
+            if [ -n "$ARCHIVE_SUBDIR" ]; then
+              echo "::error::context_artifact and archive_subdir are mutually exclusive"; exit 1
+            fi
+            if [ "$CONTEXT" != "." ]; then
+              echo "::error::context_artifact requires context='.'; got '$CONTEXT'"; exit 1
+            fi
+            if [ -n "$CONTEXT_ARTIFACT_ID" ]; then
+              [[ "$CONTEXT_ARTIFACT_ID" =~ ^[0-9]+$ ]] && [ "${#CONTEXT_ARTIFACT_ID}" -le 20 ] \
+                || { echo "::error::invalid context_artifact_id: $CONTEXT_ARTIFACT_ID"; exit 1; }
+            fi
+            if [ -n "$CONTEXT_ARTIFACT" ]; then
+              # Validate artifact name: safe characters, no traversal, length <= 128
+              [[ "$CONTEXT_ARTIFACT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+                && [ "${#CONTEXT_ARTIFACT}" -le 128 ] \
+                && [[ "$CONTEXT_ARTIFACT" != *".."* ]] \
+                || { echo "::error::invalid context_artifact name: $CONTEXT_ARTIFACT"; exit 1; }
+            fi
+            # Validate dockerfile: must be relative, no leading /, no . or .. components
+            [[ "$DOCKERFILE" != /* ]] \
+              && [[ "$DOCKERFILE" != "." ]] \
+              && [[ "/$DOCKERFILE/" != *"/../"* ]] \
+              && [[ "/$DOCKERFILE/" != *"/./"* ]] \
+              && [[ "$DOCKERFILE" != ".."* ]] \
+              || { echo "::error::context_artifact requires a relative dockerfile without traversal: $DOCKERFILE"; exit 1; }
+            artifact_dir="${RUNNER_TEMP}/oci-ctx-artifact"
+            rm -rf "$artifact_dir"
+            mkdir -p "$artifact_dir"
+            build_context="$artifact_dir"
+            build_file="${artifact_dir}/${DOCKERFILE}"
+          elif [ -n "$ARCHIVE_SUBDIR" ]; then
+            [[ "$ARCHIVE_SUBDIR" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] \
+              || { echo "::error::invalid archive_subdir: $ARCHIVE_SUBDIR"; exit 1; }
+            ctx="${RUNNER_TEMP}/oci-ctx-${ARCHIVE_SUBDIR}"
+            rm -rf "$ctx"
+            mkdir -p "$ctx"
+            git archive --format=tar -o "${ctx}/${ARCHIVE_SUBDIR}.tar" HEAD -- "$ARCHIVE_SUBDIR"
+            cp -- "$DOCKERFILE" "${ctx}/Dockerfile"
+            build_context="$ctx"
+            build_file="${ctx}/Dockerfile"
+          else
+            build_context="$CONTEXT"
+            build_file="$DOCKERFILE"
+          fi
+          {
+            echo "short_sha=${short_sha}"
+            echo "cache_scope=${scope}-arm64"
+            echo "cache_mode=${CACHE_MODE}"
+            echo "build_context=${build_context}"
+            echo "build_file=${build_file}"
+            if [ -n "$artifact_dir" ]; then
+              echo "artifact_dir=${artifact_dir}"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download build context artifact (by immutable ID)
+        if: inputs.context_artifact_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ inputs.context_artifact_id }}
+          path: ${{ steps.meta.outputs.artifact_dir }}
+
+      - name: Download build context artifact (by name)
+        if: inputs.context_artifact_id == '' && inputs.context_artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.context_artifact }}
+          path: ${{ steps.meta.outputs.artifact_dir }}
+
+      - name: Verify downloaded context artifact
+        if: inputs.context_artifact != '' || inputs.context_artifact_id != ''
+        env:
+          ARTIFACT_DIR: ${{ steps.meta.outputs.artifact_dir }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          set -euo pipefail
+          python3 -c '
+          import os, sys, stat
+          raw_dir = os.environ.get("ARTIFACT_DIR", "")
+          if not raw_dir or os.path.islink(raw_dir) or not os.path.isdir(raw_dir):
+              print("::error::ARTIFACT_DIR is empty, a symlink, or not a directory:", repr(raw_dir))
+              sys.exit(1)
+          root = os.path.realpath(raw_dir)
+          dockerfile = os.environ["DOCKERFILE"]
+          if not os.path.isdir(root) or not os.listdir(root):
+              print("::error::artifact directory is empty or missing:", root)
+              sys.exit(1)
+          for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+              for name in dirnames + filenames:
+                  full = os.path.join(dirpath, name)
+                  st = os.lstat(full)
+                  if stat.S_ISLNK(st.st_mode):
+                      target = os.readlink(full)
+                      if os.path.isabs(target):
+                          print(f"::error::absolute symlink rejected: {full} -> {target}")
+                          sys.exit(1)
+                      if not os.path.exists(full):
+                          print(f"::error::dangling symlink rejected: {full} -> {target}")
+                          sys.exit(1)
+                      resolved = os.path.realpath(full)
+                      if os.path.commonpath([root, resolved]) != root:
+                          print(f"::error::escaping symlink rejected: {full} -> {target} (resolves to {resolved})")
+                          sys.exit(1)
+                  elif not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                      print(f"::error::special file rejected: {full} (mode {oct(st.st_mode)})")
+                      sys.exit(1)
+          df_path = os.path.join(root, dockerfile)
+          if os.path.islink(df_path):
+              print(f"::error::dockerfile must not be a symlink: {df_path}")
+              sys.exit(1)
+          df_real = os.path.realpath(df_path)
+          if os.path.commonpath([root, df_real]) != root:
+              print(f"::error::dockerfile resolves outside artifact: {df_real}")
+              sys.exit(1)
+          if not os.path.exists(df_real) or not stat.S_ISREG(os.lstat(df_real).st_mode):
+              print(f"::error::dockerfile not found or not a regular file: {df_path}")
+              sys.exit(1)
+          print(f"OK: artifact verified ({sum(len(f) for _, _, f in os.walk(root))} files)")
+          '
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Assume ECR push role via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.OCI_AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws_region }}
+          role-session-name: ${{ inputs.session_prefix }}-${{ github.run_id }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+
+      - name: Build and push native linux/arm64 OCI image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ steps.meta.outputs.build_context }}
+          file: ${{ steps.meta.outputs.build_file }}
+          target: ${{ inputs.target }}
+          build-args: ${{ inputs.build_args }}
+          platforms: linux/arm64
+          push: true
+          provenance: false
+          cache-from: type=gha,scope=${{ steps.meta.outputs.cache_scope }}
+          cache-to: type=gha,mode=${{ steps.meta.outputs.cache_mode }},scope=${{ steps.meta.outputs.cache_scope }}
+          tags: ${{ steps.login-ecr.outputs.registry }}/${{ inputs.repository }}:sha-${{ steps.meta.outputs.short_sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.login-ecr.outputs.registry }}/${{ inputs.repository }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Record immutable digest
+        id: summary
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_REF: ${{ steps.login-ecr.outputs.registry }}/${{ inputs.repository }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::missing or invalid digest: $DIGEST"; exit 1; }
+          echo "image_ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
+          echo "Published immutable linux/arm64 image digest: \`${IMAGE_REF}\`" >> "$GITHUB_STEP_SUMMARY"
