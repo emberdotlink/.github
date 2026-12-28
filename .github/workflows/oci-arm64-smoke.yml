@@ -1,0 +1,129 @@
+name: OCI ARM64 Smoke Build
+
+# Keyless PR smoke build on native ubuntu-24.04-arm (linux/arm64 only).
+# Restores BuildKit GHA cache read-only from main (never writes cache from PRs).
+on:
+  workflow_call:
+    inputs:
+      image_name:
+        description: "Local smoke tag name (e.g. ember-daemon)"
+        required: true
+        type: string
+      context:
+        description: "Docker build context directory"
+        required: false
+        type: string
+        default: "."
+      dockerfile:
+        description: "Path to Dockerfile relative to repository root"
+        required: false
+        type: string
+        default: "Dockerfile"
+      target:
+        description: "Optional multi-stage build target"
+        required: false
+        type: string
+        default: ""
+      build_args:
+        description: "Optional newline-separated KEY=VALUE build arguments"
+        required: false
+        type: string
+        default: ""
+      archive_subdir:
+        description: "Optional single subdir to pack into <subdir>.tar with dockerfile in a temp build context"
+        required: false
+        type: string
+        default: ""
+      cache_scope:
+        description: "BuildKit GHA cache scope key matching the main publish workflow"
+        required: true
+        type: string
+      check_nonroot_uid:
+        description: "Optional expected numeric UID verified offline via /usr/bin/id -u"
+        required: false
+        type: string
+        default: ""
+      timeout_minutes:
+        description: "Job timeout in minutes"
+        required: false
+        type: number
+        default: 30
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Smoke build linux/arm64 (${{ inputs.image_name }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare build context
+        id: meta
+        env:
+          IMAGE_NAME: ${{ inputs.image_name }}
+          ARCHIVE_SUBDIR: ${{ inputs.archive_subdir }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+          CACHE_SCOPE: ${{ inputs.cache_scope }}
+          CHECK_UID: ${{ inputs.check_nonroot_uid }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_NAME" =~ ^[a-z0-9][a-z0-9._/-]*$ ]] || { echo "::error::invalid image_name: $IMAGE_NAME"; exit 1; }
+          [[ "$CONTEXT" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$CONTEXT" != -* ]] && [[ "/$CONTEXT/" != *"/../"* ]] || { echo "::error::invalid context: $CONTEXT"; exit 1; }
+          [[ "$DOCKERFILE" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$DOCKERFILE" != -* ]] && [[ "/$DOCKERFILE/" != *"/../"* ]] || { echo "::error::invalid dockerfile: $DOCKERFILE"; exit 1; }
+          if [ -n "$CHECK_UID" ]; then
+            [[ "$CHECK_UID" =~ ^[0-9]+$ ]] || { echo "::error::invalid check_nonroot_uid: $CHECK_UID"; exit 1; }
+          fi
+          scope="${CACHE_SCOPE//\//-}"
+          [[ "$scope" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::invalid cache_scope: $scope"; exit 1; }
+          if [ -n "$ARCHIVE_SUBDIR" ]; then
+            [[ "$ARCHIVE_SUBDIR" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] \
+              || { echo "::error::invalid archive_subdir: $ARCHIVE_SUBDIR"; exit 1; }
+            ctx="${RUNNER_TEMP}/oci-ctx-${ARCHIVE_SUBDIR}"
+            rm -rf "$ctx"
+            mkdir -p "$ctx"
+            git archive --format=tar -o "${ctx}/${ARCHIVE_SUBDIR}.tar" HEAD -- "$ARCHIVE_SUBDIR"
+            cp -- "$DOCKERFILE" "${ctx}/Dockerfile"
+            build_context="$ctx"
+            build_file="${ctx}/Dockerfile"
+          else
+            build_context="$CONTEXT"
+            build_file="$DOCKERFILE"
+          fi
+          {
+            echo "cache_scope=${scope}-arm64"
+            echo "build_context=${build_context}"
+            echo "build_file=${build_file}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build native linux/arm64 smoke image (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ steps.meta.outputs.build_context }}
+          file: ${{ steps.meta.outputs.build_file }}
+          target: ${{ inputs.target }}
+          build-args: ${{ inputs.build_args }}
+          platforms: linux/arm64
+          push: false
+          load: true
+          cache-from: type=gha,scope=${{ steps.meta.outputs.cache_scope }}
+          tags: ${{ inputs.image_name }}:smoke
+
+      - name: Verify non-root UID offline
+        if: inputs.check_nonroot_uid != ''
+        env:
+          IMAGE_NAME: ${{ inputs.image_name }}
+          EXPECTED_UID: ${{ inputs.check_nonroot_uid }}
+        run: |
+          set -euo pipefail
+          uid=$(docker run --rm --network none --entrypoint /usr/bin/id "${IMAGE_NAME}:smoke" -u)
+          test "$uid" = "$EXPECTED_UID" || { echo "::error::expected UID ${EXPECTED_UID}, got ${uid}"; exit 1; }
