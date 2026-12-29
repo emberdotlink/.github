@@ -93,6 +93,60 @@ jobs:
           failed=0
           mapfile -d '' files < <(find . -type f -print0 | sort -z)
 
+          CHECKOUT_EXPR='
+            explode(.) | .. | select(tag == "!!map") | to_entries | .[]
+            | select((.key | kind == "scalar") and (.key | downcase) == "persist-credentials")
+            | select(.value | (tag != "!!bool" or . != false))
+            | .value | line
+          '
+          DOCKER_EXPR='
+            explode(.) | .. | select(tag == "!!map") | to_entries | .[]
+            | select((.key | kind == "scalar") and ((.key | downcase) == "uses" or (.key | downcase) == "image"))
+            | select(.value | kind == "scalar")
+            | select(.value | test("(?i)^[[:space:]]*docker://"))
+            | select(.value | test("^docker://[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$") | not)
+            | .value | line
+          '
+          CONTAINER_EXPR='
+            explode(.) | select(tag == "!!map") | to_entries | .[]
+            | select((.key | kind == "scalar") and (.key | downcase) == "jobs")
+            | .value | select(tag == "!!map") | .[] | select(tag == "!!map")
+            | to_entries | .[] | select(.key | kind == "scalar")
+            | (
+                (select((.key | downcase) == "container") | .value
+                  | (select(kind == "scalar") // (select(tag == "!!map") | to_entries | .[]
+                      | select((.key | kind == "scalar") and (.key | downcase) == "image")
+                      | .value | select(kind == "scalar")))),
+                (select((.key | downcase) == "services") | .value | select(tag == "!!map") | .[]
+                  | select(tag == "!!map") | to_entries | .[]
+                  | select((.key | kind == "scalar") and (.key | downcase) == "image")
+                  | .value | select(kind == "scalar"))
+              )
+            | select(test("^[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$") | not)
+            | line
+          '
+
+          # Self-test: prove every rule fires against the runner's live grep and yq.
+          st="$RUNNER_TEMP/policy-lint-selftest.yml"
+          cat <<'EOF' > "$st"
+          x-img: &img docker://alpine:3.20
+          jobs:
+            j:
+              container: node:20
+              services:
+                db:
+                  image: postgres:16
+              steps:
+                - uses: *img
+                  with:
+                    !x Persist-Credentials: true
+          EOF
+          test -n "$(yq -N eval "$CHECKOUT_EXPR" "$st")" || { echo "::error title=policy-lint/self-test::checkout-credentials failed to fire."; exit 1; }
+          test -n "$(yq -N eval "$DOCKER_EXPR" "$st")" || { echo "::error title=policy-lint/self-test::docker-pin failed to fire."; exit 1; }
+          test "$(yq -N eval "$CONTAINER_EXPR" "$st" | wc -l)" -eq 2 || { echo "::error title=policy-lint/self-test::container-pin failed to fire on container and service."; exit 1; }
+          printf '# ziz%s: ign%s[unpinned-uses] x\n' mor ore | grep -qiEa -e '[z]izmor.*ignore.*\[' || { echo "::error title=policy-lint/self-test::no-ignore failed to fire."; exit 1; }
+          rm -f "$st"
+
           status=0
           grep -rniEa -e '[z]izmor.*ignore.*\[' -- . \
             | sed 's/^/match: /' || status=$?
@@ -126,15 +180,15 @@ jobs:
 
           yq_deny checkout-credentials \
             'Set persist-credentials to false; a checkout must not keep its token.' \
-            'explode(.) | .. | select(tag == "!!map") | to_entries | .[] | select(.key | kind == "scalar") | select((.key | downcase) == "persist-credentials") | select(.value | (tag != "!!bool" or . != false)) | .value | line'
+            "$CHECKOUT_EXPR"
 
           yq_deny docker-pin \
             'Pin a docker:// image by digest: docker://<image>@sha256:<digest>.' \
-            'explode(.) | .. | select(tag == "!!map") | to_entries | .[] | select(.key | kind == "scalar") | select((.key | downcase) == "uses" or (.key | downcase) == "image") | select(.value | kind == "scalar") | select(.value | test("(?i)^[[:space:]]*docker://")) | select(.value | test("^docker://[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$") | not) | .value | line'
+            "$DOCKER_EXPR"
 
           yq_deny container-pin \
             'Pin job container and service images by digest: <image>@sha256:<digest>.' \
-            'explode(.) | select(tag == "!!map") | to_entries | .[] | select((.key | kind == "scalar") and (.key | downcase) == "jobs") | .value | select(tag == "!!map") | .[] | select(tag == "!!map") | to_entries | .[] | select(.key | kind == "scalar") | ((select((.key | downcase) == "container") | .value | ((select(kind == "scalar")) // (select(tag == "!!map") | to_entries | .[] | select((.key | kind == "scalar") and (.key | downcase) == "image") | .value | select(kind == "scalar")))), (select((.key | downcase) == "services") | .value | select(tag == "!!map") | .[] | select(tag == "!!map") | to_entries | .[] | select((.key | kind == "scalar") and (.key | downcase) == "image") | .value | select(kind == "scalar"))) | select(test("^[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$") | not) | line'
+            "$CONTAINER_EXPR"
 
           exit "$failed"
 
