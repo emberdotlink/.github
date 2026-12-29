@@ -1,0 +1,218 @@
+name: policy-lint
+
+# Public org workflow-security and 40-hex SHA pin lint (zizmor + YAML policy checks).
+# Runs on PRs, merge groups, workflow_call, or org rulesets (takes no inputs or event filters).
+on:
+  pull_request:
+  merge_group:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  policy-lint:
+    name: policy-lint
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse unsupported trigger events
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        run: |
+          echo "::error title=policy-lint/trigger::Unsupported event '${GITHUB_EVENT_NAME}'; require pull_request or merge_group."
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Stage raw workflow, action and Dependabot blobs
+        id: stage
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/policy-lint"
+          list="$RUNNER_TEMP/policy-lint.list"
+          rm -rf "$stage" "$list"
+          mkdir -p "$stage"
+          git ls-files -s -z -- \
+            ':(glob,icase).github/workflows/*.yml' ':(glob,icase).github/workflows/*.yaml' \
+            ':(glob,icase).github/dependabot.yml' ':(glob,icase).github/dependabot.yaml' \
+            ':(glob,icase)**/action.yml' ':(glob,icase)**/action.yaml' \
+            > "$list"
+          staged=0
+          while IFS= read -r -d '' entry; do
+            meta=${entry%%$'\t'*}
+            path=${entry#*$'\t'}
+            mode=${meta%% *}
+            oid=${meta#* }; oid=${oid%% *}
+            if [[ "$path" == *[[:cntrl:]]* ]]; then
+              printf 'path=%q\n' "$path"
+              echo "::error title=policy-lint/path::Control characters are forbidden in workflow, Dependabot, and action paths."
+              exit 1
+            fi
+            if [[ ! "$path" =~ ^(\.github/workflows/[^/]+\.(yml|yaml)|\.github/dependabot\.(yml|yaml)|(.+/)?action\.(yml|yaml))$ ]]; then
+              printf 'path=%q\n' "$path"
+              echo "::error title=policy-lint/path::Use canonical lowercase workflow, Dependabot, and action filenames."
+              exit 1
+            fi
+            if [ "$mode" != "100644" ] && [ "$mode" != "100755" ]; then
+              printf 'path=%q (mode %s)\n' "$path" "$mode"
+              echo "::error title=policy-lint/symlink::Workflow, Dependabot, and action files must be regular files (no symlinks)."
+              exit 1
+            fi
+            mkdir -p -- "$stage/$(dirname -- "$path")"
+            # Read raw committed blobs directly so .gitattributes working-tree filters cannot alter linted bytes.
+            git cat-file blob "$oid" > "$stage/$path"
+            staged=$((staged + 1))
+          done < "$list"
+          rm -f "$list"
+          echo "staged=${staged}" >> "$GITHUB_OUTPUT"
+          if [ "$staged" -eq 0 ]; then
+            echo "No workflow, Dependabot, or action files tracked; skipping lint."
+            exit 0
+          fi
+          # Replace workspace with staged blobs only (no .git or repo zizmor.yml) so zizmor
+          # emits workspace-relative annotations without discovering repo config.
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          cp -a "$stage/." .
+          rm -rf "$stage"
+
+          cat <<'EOF' > "$RUNNER_TEMP/zizmor.yml"
+          rules:
+            unpinned-uses:
+              config:
+                policies:
+                  "*": hash-pin
+          EOF
+
+      - name: Policy rules
+        if: steps.stage.outputs.staged != '0'
+        run: |
+          set -uo pipefail
+          failed=0
+          mapfile -d '' files < <(find . -type f -print0 | sort -z)
+
+          CHECKOUT_EXPR='
+            explode(.) | .. | select(kind == "map") | to_entries | .[]
+            | select((.key | kind == "scalar") and (.key | downcase) == "persist-credentials")
+            | select(.value | (tag != "!!bool" or . != false))
+            | .value | line
+          '
+          DOCKER_EXPR='
+            explode(.) | .. | select(kind == "map") | to_entries | .[]
+            | select((.key | kind == "scalar") and ((.key | downcase) == "uses" or (.key | downcase) == "image"))
+            | select(.value | kind == "scalar")
+            | select(.value | test("(?i)^[[:space:]]*docker://"))
+            | select(.value | test("^docker://[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$") | not)
+            | .value | line
+          '
+          CONTAINER_EXPR='
+            explode(.) | select(kind == "map") | to_entries | .[]
+            | select((.key | kind == "scalar") and (.key | downcase) == "jobs")
+            | .value | select(kind == "map") | .[] | select(kind == "map")
+            | to_entries | .[] | select(.key | kind == "scalar")
+            | (
+                (select((.key | downcase) == "container") | .value
+                  | (
+                      select(kind == "scalar" and tag != "!!null"),
+                      (select(kind == "map") | to_entries | .[]
+                        | select((.key | kind == "scalar") and (.key | downcase) == "image")
+                        | .value | select(kind == "scalar"))
+                    )),
+                (select((.key | downcase) == "services") | .value
+                  | (
+                      select(kind == "scalar" and tag != "!!null"),
+                      (select(kind == "map") | .[]
+                        | (
+                            select(kind == "scalar" and tag != "!!null"),
+                            (select(kind == "map") | to_entries | .[]
+                              | select((.key | kind == "scalar") and (.key | downcase) == "image")
+                              | .value | select(kind == "scalar"))
+                          ))
+                    ))
+              )
+            | select(test("^[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$") | not)
+            | line
+          '
+
+          # Self-test: prove every rule fires against the runner's live grep and yq.
+          st="$RUNNER_TEMP/policy-lint-selftest.yml"
+          {
+            cat <<'EOF'
+          x-img: &img docker://alpine:3.20
+          jobs:
+            j:
+              container: node:20
+              services: !x
+                db:
+                  image: postgres:16
+          EOF
+            printf '      cache: $%s fromJSON(\x27{"image":"redis:7"}\x27) }}\n' '{{'
+            cat <<'EOF'
+              steps:
+                - uses: *img
+                  with: !x
+                    !x Persist-Credentials: true
+          EOF
+          } > "$st"
+          test -n "$(yq -N eval "$CHECKOUT_EXPR" "$st")" || { echo "::error title=policy-lint/self-test::checkout-credentials failed to fire."; exit 1; }
+          test -n "$(yq -N eval "$DOCKER_EXPR" "$st")" || { echo "::error title=policy-lint/self-test::docker-pin failed to fire."; exit 1; }
+          test "$(yq -N eval "$CONTAINER_EXPR" "$st" | wc -l)" -eq 3 || { echo "::error title=policy-lint/self-test::container-pin failed to fire on container, service map, and service scalar."; exit 1; }
+          printf '# ziz%s: ign%s[unpinned-uses] x\n' mor ore | grep -qiEa -e '[z]izmor.*ignore.*\[' || { echo "::error title=policy-lint/self-test::no-ignore failed to fire."; exit 1; }
+          rm -f "$st"
+
+          status=0
+          grep -rniEa -e '[z]izmor.*ignore.*\[' -- . \
+            | sed 's/^/match: /' || status=$?
+          case $status in
+            0) echo "::error title=policy-lint/no-ignore::Inline zizmor audit suppressions are forbidden."; failed=1 ;;
+            1) ;;
+            *) echo "::error title=policy-lint/no-ignore::grep failed"; failed=1 ;;
+          esac
+
+          yq_deny() {
+            local rule=$1 message=$2 expr=$3 f out hit=0
+            for f in "${files[@]}"; do
+              if ! out=$(yq -N eval "$expr" "$f"); then
+                printf 'path=%q\n' "$f"
+                echo "::error title=policy-lint/${rule}::yq failed to parse staged YAML."
+                failed=1
+                return
+              fi
+              if [ -n "$out" ]; then
+                while IFS= read -r line; do
+                  printf 'path=%q line=%s\n' "$f" "$line"
+                done <<< "$out"
+                hit=1
+              fi
+            done
+            if [ "$hit" -eq 1 ]; then
+              echo "::error title=policy-lint/${rule}::${message}"
+              failed=1
+            fi
+          }
+
+          yq_deny checkout-credentials \
+            'Set persist-credentials to false; a checkout must not keep its token.' \
+            "$CHECKOUT_EXPR"
+
+          yq_deny docker-pin \
+            'Pin a docker:// image by digest: docker://<image>@sha256:<digest>.' \
+            "$DOCKER_EXPR"
+
+          yq_deny container-pin \
+            'Pin job container and service images by digest: <image>@sha256:<digest>.' \
+            "$CONTAINER_EXPR"
+
+          exit "$failed"
+
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        if: ${{ !cancelled() && (success() || failure()) && steps.stage.outcome == 'success' && steps.stage.outputs.staged != '0' }}
+        with:
+          version: 1.33.1
+          config: ${{ runner.temp }}/zizmor.yml
+          strict-collection: true
+          online-audits: true
+          advanced-security: false
+          annotations: true
