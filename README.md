@@ -13,5 +13,5 @@ Organization-wide community health files and shareable Renovate presets for `emb
 
 - `.github/workflows/oci-arm64-smoke.yml`: Keyless native `linux/arm64` PR smoke build with read-only BuildKit GHA cache restore and optional offline non-root UID check.
 - `.github/workflows/oci-arm64-ecr.yml`: Native `linux/arm64` OCI build, GitHub OIDC Amazon ECR push (`push`/`workflow_dispatch` on default branch only), configurable BuildKit `cache_mode` (`min`/`max`), and SLSA build provenance attestation.
-- `.github/workflows/policy-lint.yml`: Public organization workflow-security and third-party 40-hex SHA pin lint (`collect` + zero-scope `zizmor`, fork-PR safe) for `emberdotlink/.github` and public organization repositories.
+- `.github/workflows/policy-lint.yml`: Public organization workflow-security and 40-hex SHA pin lint (`zizmor` + YAML policy checks, fork-PR safe) for `emberdotlink/.github` and public organization repositories.
 - `.github/workflows/pr-hygiene.yml`: Read-only, zero-secret PR body and same-repo issue-link hygiene workflow for public repositories (fork-PR safe).
