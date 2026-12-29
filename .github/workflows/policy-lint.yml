@@ -1,0 +1,136 @@
+name: policy-lint
+
+# Shared workflow-security policy lint for public emberdotlink repositories.
+#
+# Runs on pull requests and merge groups of this repository and can be targeted
+# by an organization ruleset (or called via workflow_call from an unprivileged
+# pull_request workflow) on public repositories.
+#
+# Workflow hygiene: zizmor audits every staged workflow, composite action, and
+# Dependabot config under a zero-scope token (no repo zizmor.yml is staged),
+# enforcing 40-hex SHA pinning on all third-party uses: references. Direct
+# job-level reusable workflows in emberdotlink/.github (.github/workflows/<file>.yml@main)
+# may pin to @main (protected by org-wide refs/tags/main blocklist and main-protection).
+# Inline ignores require a reason and cannot suppress pin or artipacked audits.
+# Explicit persist-credentials must be false, and docker:// uses/image refs must
+# pin an @sha256:<64-hex> digest.
+
+# A ruleset run gets no inputs and ignores event filters, so the workflow takes
+# none of either.
+on:
+  pull_request:
+  merge_group:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  collect:
+    name: collect
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      # On pull_request_target the checkout is the base branch, so lint would pass vacuously.
+      - name: Refuse pull_request_target callers
+        if: github.event_name == 'pull_request_target'
+        run: exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Stage workflow, action and Dependabot definitions
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/policy-lint"
+          git ls-files -z -- \
+            ':(glob).github/workflows/*.yml' ':(glob).github/workflows/*.yaml' \
+            ':(glob).github/dependabot.yml' ':(glob).github/dependabot.yaml' \
+            ':(glob)**/action.yml' ':(glob)**/action.yaml' \
+            | xargs -0 -r cp --parents -t "$RUNNER_TEMP/policy-lint" --
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: policy-lint-inputs
+          path: ${{ runner.temp }}/policy-lint
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Policy rules
+        run: |
+          set -uo pipefail
+          failed=0
+          # deny <rule> <message> <git grep arguments>: any match is a violation.
+          deny() {
+            local rule=$1 message=$2 status=0
+            shift 2
+            git grep -nE "$@" || status=$?
+            case $status in
+              0) echo "::error title=policy-lint/${rule}::${message}"; failed=1 ;;
+              1) ;;
+              *) echo "::error title=policy-lint/${rule}::git grep failed"; failed=1 ;;
+            esac
+          }
+          deny ignore-reason 'A zizmor ignore needs a reason after the closing bracket.' \
+            -i -e 'zizmor[[:space:]]*:[[:space:]]*ignore[[:space:]]*\[[^]]*\][[:space:]]*$' \
+            -- .github ':(glob)**/action.yml' ':(glob)**/action.yaml'
+          deny no-pin-ignore 'Do not suppress zizmor pin or artipacked audits inline.' \
+            -i -e 'zizmor[[:space:]]*:[[:space:]]*ignore[[:space:]]*\[[^]]*(unpinned-uses|unpinned-images|impostor-commit|ref-confusion|artipacked)' \
+            -- .github ':(glob)**/action.yml' ':(glob)**/action.yaml'
+          # zizmor flags a missing persist-credentials but accepts an explicit true.
+          # Only a YAML key counts, in block or flow style, so prose and comments do not.
+          deny checkout-credentials 'Set persist-credentials to false; a checkout must not keep its token.' \
+            -i -e "(^|[{,])[[:space:]]*[\"']?persist-credentials[\"']?[[:space:]]*:" \
+            --and --not -e "^([[:space:]]*|[^#]*[{,][[:space:]]*)[\"']?persist-credentials[\"']?[[:space:]]*:[[:space:]]*false([[:space:]]*([,}].*)?|[[:space:]]+#.*)?$" \
+            -- .github ':(glob)**/action.yml' ':(glob)**/action.yaml'
+          # zizmor flags a docker:// image without a digest only under a non-default persona.
+          # Only a `uses` or `image` key counts, so comments and shell strings do not.
+          deny docker-pin 'Pin a docker:// image by digest: docker://<image>@sha256:<digest>.' \
+            -e "(^|[{,])[[:space:]]*(-[[:space:]]*)?[\"']?([Uu][Ss][Ee][Ss]|[Ii][Mm][Aa][Gg][Ee])[\"']?:[[:space:]]*[\"']?[Dd][Oo][Cc][Kk][Ee][Rr]://" \
+            --and --not -e "^([[:space:]]*(-[[:space:]]*)?|[^#]*[{,][[:space:]]*)[\"']?([Uu][Ss][Ee][Ss]|[Ii][Mm][Aa][Gg][Ee])[\"']?:[[:space:]]*[\"']?docker://[^[:space:]#\"',}]*@sha256:[0-9a-f]{64}[\"']?([[:space:]]*([,}].*)?|[[:space:]]+#.*)?$" \
+            -- .github ':(glob)**/action.yml' ':(glob)**/action.yaml'
+          exit "$failed"
+
+  zizmor:
+    name: zizmor
+    needs: collect
+    # Run even when a policy rule failed, so a required zizmor check is never
+    # reported as skipped; without the artifact the download fails.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    # Zero-scope token: enough for the online audits to query public action
+    # repos, unable to read or mutate any repository.
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: policy-lint-inputs
+
+      # Localize direct job-level reusable workflow calls targeting
+      # emberdotlink/.github/.github/workflows/<file>.ya?ml@main to self-repo refs
+      # so zizmor accepts @main without relaxing unpinned-uses for third-party
+      # actions, composite actions, step-level uses:, other repos, or non-main refs.
+      - name: Localize first-party public reusable workflow refs
+        run: |
+          set -euo pipefail
+          if [ -d .github/workflows ]; then
+            while IFS= read -r -d '' wf; do
+              lines=$(yq -N eval '(.jobs // {}) | select(tag == "!!map") | .[] | select(tag == "!!map") | .uses | select(tag == "!!str") | select(test("^emberdotlink/\\.github/\\.github/workflows/[A-Za-z0-9_-][A-Za-z0-9._-]*\\.ya?ml@main$")) | select(test("\\.\\.") | not) | line' "$wf" | paste -sd, -)
+              if [ -n "$lines" ]; then
+                LINES=",$lines," perl -pi -e \
+                  'if (index($ENV{LINES}, ",$.,") >= 0) { s#^([ ]*["\x27]?uses["\x27]?[ \t]*:[ \t]*)(["\x27]?)emberdotlink/\.github/(\.github/workflows/[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.(?!\.))*\.ya?ml)\@main\2(?=(?:[ \t]+\#.*|[ \t]*)\r?$)#$1$2\$/$3$2# }' "$wf"
+              fi
+            done < <(find .github/workflows -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print0)
+          fi
+
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: 1.33.1
+          strict-collection: true
+          online-audits: true
+          advanced-security: false
+          annotations: true
