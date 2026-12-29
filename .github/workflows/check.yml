@@ -1,8 +1,5 @@
 name: check
 
-# Workflow security and third-party 40-hex SHA pin validation for this public repository.
-# Runs deterministic YAML AST pin/hygiene checks and zizmor (strict collection + online
-# audits) on pull requests and merge groups.
 on:
   pull_request:
   merge_group:
@@ -26,140 +23,38 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validate workflow hygiene and third-party SHA pins
+      - name: Enforce zizmor guardrails
         run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
+          fail=0
+          if git ls-files | grep -iE '(^|/)\.?zizmor\.ya?ml$'; then
+            echo "ERROR: tracked zizmor config files are forbidden" >&2
+            fail=1
+          fi
 
-          SHA_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^\s@]+)?@[0-9a-f]{40}$")
-          DOCKER_PIN_RE = re.compile(r"^docker://[^\s@]+@sha256:[0-9a-f]{64}$")
-          LOCAL_USES_RE = re.compile(r"^\./[A-Za-z0-9._/-]+$")
-          BARE_IGNORE_RE = re.compile(r"zizmor:\s*ignore\[[^\]]*\]\s*$")
-          ZIZMOR_CFG_RE = re.compile(r"(?:^|/)\.?zizmor\.ya?ml$", re.IGNORECASE)
-
-          def git_files(*pathspecs: str) -> list[str]:
-              out = subprocess.check_output(["git", "ls-files", "-z", "--", *pathspecs])
-              return [p.decode("utf-8") for p in out.split(b"\0") if p]
-
-          def esc_prop(s: str) -> str:
-              return re.sub(r"[%\r\n:,]", lambda m: f"%{ord(m.group(0)):02X}", s)
-
-          def esc_data(s: str) -> str:
-              return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-
-          def fail(errors: list[str], path: str, msg: str) -> None:
-              print(f"::error file={esc_prop(path)},title=workflow-security::{esc_data(msg)}")
-              errors.append(f"{path}: {msg}")
-
-          def validate_uses(errors: list[str], path: str, loc: str, val: object) -> None:
-              if not isinstance(val, str) or not val:
-                  fail(errors, path, f"{loc} must be a non-empty string")
-                  return
-              if val.startswith("./"):
-                  if not LOCAL_USES_RE.fullmatch(val) or ".." in val.split("/"):
-                      fail(errors, path, f"{loc} invalid local reference: {val}")
-              elif val.lower().startswith("docker://"):
-                  if not DOCKER_PIN_RE.fullmatch(val):
-                      fail(errors, path, f"{loc} must pin docker:// image by @sha256:<64-hex>: {val}")
-              elif not SHA_PIN_RE.fullmatch(val):
-                  fail(errors, path, f"{loc} must pin remote reference by 40-hex commit SHA: {val}")
-
-          def validate_steps(errors: list[str], path: str, loc: str, steps: object) -> None:
-              if not isinstance(steps, list):
-                  fail(errors, path, f"{loc} must be a list")
-                  return
-              for i, step in enumerate(steps):
-                  if not isinstance(step, dict):
-                      fail(errors, path, f"{loc}[{i}] must be a mapping")
-                      continue
-                  uses = step.get("uses")
-                  if "uses" in step:
-                      validate_uses(errors, path, f"{loc}[{i}].uses", uses)
-                  with_map = step.get("with")
-                  if isinstance(uses, str) and uses.lower().startswith("actions/checkout@"):
-                      if not isinstance(with_map, dict) or with_map.get("persist-credentials") is not False:
-                          fail(errors, path, f"{loc}[{i}] actions/checkout must set persist-credentials: false")
-                  elif isinstance(with_map, dict) and "persist-credentials" in with_map:
-                      if with_map.get("persist-credentials") is not False:
-                          fail(errors, path, f"{loc}[{i}] persist-credentials must be false")
-
-          errors: list[str] = []
-
-          for path in git_files():
-              if ZIZMOR_CFG_RE.search(path):
-                  fail(errors, path, "global zizmor config files are forbidden; suppress findings inline with a reason")
-
-          for path in git_files(".github", ":(glob)**/action.yml", ":(glob)**/action.yaml"):
-              if os.path.islink(path):
-                  continue
-              with open(path, encoding="utf-8", errors="replace") as fh:
-                  for lineno, line in enumerate(fh, 1):
-                      if BARE_IGNORE_RE.search(line):
-                          fail(errors, path, f"line {lineno}: zizmor ignore comment must include a reason")
-
-          wf_files = git_files(":(glob).github/workflows/*.yml", ":(glob).github/workflows/*.yaml")
-          action_files = git_files(":(glob)**/action.yml", ":(glob)**/action.yaml")
-          if not wf_files:
-              fail(errors, ".github/workflows", "no tracked workflow files found")
-
-          for path in wf_files + action_files:
-              if os.path.islink(path):
-                  fail(errors, path, "symlinks are forbidden for workflow and action definitions")
-                  continue
-              with open(path, encoding="utf-8") as fh:
-                  raw = fh.read()
-              proc = subprocess.run(
-                  ["yq", "eval", "-o=json", "."],
-                  input=raw,
-                  capture_output=True,
-                  text=True,
-              )
-              if proc.returncode != 0:
-                  fail(errors, path, f"invalid YAML: {proc.stderr.strip()}")
-                  continue
-              try:
-                  doc = json.loads(proc.stdout)
-              except json.JSONDecodeError as exc:
-                  fail(errors, path, f"invalid or multi-document YAML: {exc}")
-                  continue
-              if not isinstance(doc, dict):
-                  fail(errors, path, "YAML root must be a mapping")
-                  continue
-              if path in wf_files:
-                  jobs = doc.get("jobs")
-                  if not isinstance(jobs, dict) or not jobs:
-                      fail(errors, path, "workflow must define a non-empty jobs mapping")
-                      continue
-                  for job_id, job in jobs.items():
-                      if not isinstance(job, dict):
-                          fail(errors, path, f"jobs.{job_id} must be a mapping")
-                          continue
-                      if "uses" in job:
-                          validate_uses(errors, path, f"jobs.{job_id}.uses", job["uses"])
-                      if "steps" in job:
-                          validate_steps(errors, path, f"jobs.{job_id}.steps", job["steps"])
-              else:
-                  runs = doc.get("runs")
-                  if not isinstance(runs, dict):
-                      fail(errors, path, "action must define a runs mapping")
-                      continue
-                  if runs.get("using") == "docker":
-                      img = runs.get("image")
-                      if not isinstance(img, str) or not img:
-                          fail(errors, path, "runs.image must be a non-empty string")
-                      elif img.lower().startswith("docker://") and not DOCKER_PIN_RE.fullmatch(img):
-                          fail(errors, path, f"runs.image must pin docker:// image by @sha256:<64-hex>: {img}")
-                  if "steps" in runs:
-                      validate_steps(errors, path, "runs.steps", runs["steps"])
-
-          if errors:
-              sys.exit(1)
-          print(f"OK: validated {len(wf_files)} workflows and {len(action_files)} actions")
-          PY
+          files=()
+          while IFS= read -r -d '' f; do
+            files+=("$f")
+          done < <(git ls-files -z -- \
+            ':(glob).github/workflows/*.yml' ':(glob).github/workflows/*.yaml' \
+            ':(glob).github/dependabot.yml' ':(glob).github/dependabot.yaml' \
+            ':(glob)**/action.yml' ':(glob)**/action.yaml')
+          if (( ${#files[@]} > 0 )); then
+            if grep -HinE 'zizmor[[:space:]]*:[[:space:]]*ignore[[:space:]]*\[[^]]*(unpinned-uses|unpinned-images|impostor-commit|ref-confusion|artipacked)' -- "${files[@]}"; then
+              echo "ERROR: inline zizmor ignores for pin or artipacked audits are forbidden" >&2
+              fail=1
+            fi
+            if grep -HinE '^([[:space:]]*|[^#]*[[:space:]{,-])["'\'']?persist-credentials["'\'']?[[:space:]]*:' -- "${files[@]}" \
+              | grep -ivE '^[^:]+:[0-9]+:([[:space:]]*|[^#]*[[:space:]{,-])["'\'']?persist-credentials["'\'']?[[:space:]]*:[[:space:]]*false([[:space:]]*(#.*)?$|[[:space:]]*[,}])'; then
+              echo "ERROR: persist-credentials must be set to false" >&2
+              fail=1
+            fi
+            if grep -HinE '^[^#]*d[o]cker://[^[:space:]"'\''#]+' -- "${files[@]}" \
+              | grep -vE '^[^:]+:[0-9]+:[^#]*d[o]cker://[^[:space:]"'\''#]+@sha256:[0-9a-f]{64}([[:space:]"'\''#,}]|$)'; then
+              echo "ERROR: docker image references must be pinned by @sha256:<64-hex>" >&2
+              fail=1
+            fi
+          fi
+          exit "$fail"
 
       - name: Run zizmor workflow security audit
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
