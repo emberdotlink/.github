@@ -94,13 +94,13 @@ jobs:
           mapfile -d '' files < <(find . -type f -print0 | sort -z)
 
           CHECKOUT_EXPR='
-            explode(.) | .. | select(tag == "!!map") | to_entries | .[]
+            explode(.) | .. | select(kind == "map") | to_entries | .[]
             | select((.key | kind == "scalar") and (.key | downcase) == "persist-credentials")
             | select(.value | (tag != "!!bool" or . != false))
             | .value | line
           '
           DOCKER_EXPR='
-            explode(.) | .. | select(tag == "!!map") | to_entries | .[]
+            explode(.) | .. | select(kind == "map") | to_entries | .[]
             | select((.key | kind == "scalar") and ((.key | downcase) == "uses" or (.key | downcase) == "image"))
             | select(.value | kind == "scalar")
             | select(.value | test("(?i)^[[:space:]]*docker://"))
@@ -108,25 +108,25 @@ jobs:
             | .value | line
           '
           CONTAINER_EXPR='
-            explode(.) | select(tag == "!!map") | to_entries | .[]
+            explode(.) | select(kind == "map") | to_entries | .[]
             | select((.key | kind == "scalar") and (.key | downcase) == "jobs")
-            | .value | select(tag == "!!map") | .[] | select(tag == "!!map")
+            | .value | select(kind == "map") | .[] | select(kind == "map")
             | to_entries | .[] | select(.key | kind == "scalar")
             | (
                 (select((.key | downcase) == "container") | .value
                   | (
                       select(kind == "scalar" and tag != "!!null"),
-                      (select(tag == "!!map") | to_entries | .[]
+                      (select(kind == "map") | to_entries | .[]
                         | select((.key | kind == "scalar") and (.key | downcase) == "image")
                         | .value | select(kind == "scalar"))
                     )),
                 (select((.key | downcase) == "services") | .value
                   | (
                       select(kind == "scalar" and tag != "!!null"),
-                      (select(tag == "!!map") | .[]
+                      (select(kind == "map") | .[]
                         | (
                             select(kind == "scalar" and tag != "!!null"),
-                            (select(tag == "!!map") | to_entries | .[]
+                            (select(kind == "map") | to_entries | .[]
                               | select((.key | kind == "scalar") and (.key | downcase) == "image")
                               | .value | select(kind == "scalar"))
                           ))
@@ -138,20 +138,24 @@ jobs:
 
           # Self-test: prove every rule fires against the runner's live grep and yq.
           st="$RUNNER_TEMP/policy-lint-selftest.yml"
-          cat <<'EOF' > "$st"
+          {
+            cat <<'EOF'
           x-img: &img docker://alpine:3.20
           jobs:
             j:
               container: node:20
-              services:
+              services: !x
                 db:
                   image: postgres:16
-                cache: ${{ fromJSON('{"image":"redis:7"}') }}
+          EOF
+            printf '      cache: $%s fromJSON(\x27{"image":"redis:7"}\x27) }}\n' '{{'
+            cat <<'EOF'
               steps:
                 - uses: *img
-                  with:
+                  with: !x
                     !x Persist-Credentials: true
           EOF
+          } > "$st"
           test -n "$(yq -N eval "$CHECKOUT_EXPR" "$st")" || { echo "::error title=policy-lint/self-test::checkout-credentials failed to fire."; exit 1; }
           test -n "$(yq -N eval "$DOCKER_EXPR" "$st")" || { echo "::error title=policy-lint/self-test::docker-pin failed to fire."; exit 1; }
           test "$(yq -N eval "$CONTAINER_EXPR" "$st" | wc -l)" -eq 3 || { echo "::error title=policy-lint/self-test::container-pin failed to fire on container, service map, and service scalar."; exit 1; }
