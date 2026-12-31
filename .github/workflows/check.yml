@@ -1,6 +1,6 @@
 name: check
 
-# Repo-local CI tests for policy-lint.yml.
+# Repo-local CI tests for policy-lint.yml, scripts, and composite actions.
 on:
   pull_request:
   workflow_dispatch:
@@ -54,3 +54,23 @@ jobs:
         env:
           DENY_OUTCOME: ${{ steps.deny-zizmor.outcome }}
         run: test "$DENY_OUTCOME" = "failure"
+
+  shared-assets-tests:
+    name: shared assets tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run pr_hygiene.py self-tests
+        run: python3 scripts/pr_hygiene.py --self-test
+
+      - name: Run OCI workflow self-tests
+        run: RUBYOPT=--disable-gems python3 scripts/test_oci_workflows.py
+
+      - name: Run composite action unit tests
+        run: node --test actions/check-not-stale/*.test.mjs actions/pulumi-preview-summary/*.test.mjs

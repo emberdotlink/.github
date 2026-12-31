@@ -1,0 +1,27 @@
+name: Check Commit Is Not Stale
+description: Fail closed if watched stack or workflow paths changed on origin's live main branch since the checked-out commit.
+
+inputs:
+  paths:
+    description: Newline-separated repo-relative paths or globs to check for changes against origin's live main branch (each must match at least one tracked file in HEAD or live main)
+    required: true
+  excludes:
+    description: Optional newline-separated repo-relative globs excluded from the diff check (wrapped as :(exclude,glob)<pattern>)
+    required: false
+    default: ""
+  github-token:
+    description: Read-only GitHub token (contents:read) used ephemerally to fetch live refs/heads/main from origin without persisting credentials to .git/config
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Verify commit is not stale relative to live origin main
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_EXCLUDES: ${{ inputs.excludes }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: bash "${ACTION_PATH}/check-not-stale.sh"
