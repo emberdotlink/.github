@@ -1,6 +1,9 @@
 name: policy-lint
 
 # Public org workflow-security and 40-hex SHA pin lint (zizmor + YAML policy checks).
+# Allows direct job-level `@main` refs for first-party reusable workflows in
+# `emberdotlink/.github` (`.github/workflows/<file>.ya?ml@main`); third-party
+# actions, composite actions, and all other refs must stay 40-hex SHA-pinned.
 # Runs on PRs, merge groups, workflow_call, or org rulesets (takes no inputs or event filters).
 on:
   pull_request:
@@ -207,8 +210,59 @@ jobs:
 
           exit "$failed"
 
-      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+      # Allow direct job-level `@main` refs for first-party reusable workflows in
+      # emberdotlink/.github (`.github/workflows/<file>.ya?ml@main`) by rewriting
+      # them to self-repo `$/...` refs before zizmor runs. Third-party actions,
+      # composite actions, step-level `uses:`, other repos, and non-`main` refs
+      # remain untouched and fail `unpinned-uses` (`hash-pin`). Org tag ruleset
+      # `block-main-tag` prevents creating `refs/tags/main`.
+      - name: Localize first-party @main reusable workflow refs
+        id: localize
         if: ${{ !cancelled() && (success() || failure()) && steps.stage.outcome == 'success' && steps.stage.outputs.staged != '0' }}
+        run: |
+          set -euo pipefail
+          localize_workflow() {
+            local wf=$1 lines
+            lines=$(yq -N eval '(.jobs // {}) | select(tag == "!!map") | .[] | select(tag == "!!map") | .uses | select(tag == "!!str") | select(test("^emberdotlink/\\.github/\\.github/workflows/[A-Za-z0-9_-][A-Za-z0-9._-]*\\.ya?ml@main$")) | select(test("\\.\\.") | not) | line' "$wf" | paste -sd, -)
+            if [ -n "$lines" ]; then
+              LINES=",$lines," perl -pi -e \
+                'if (index($ENV{LINES}, ",$.,") >= 0) { s#^([ ]*["\x27]?uses["\x27]?[ \t]*:[ \t]*)(["\x27]?)emberdotlink/\.github/(\.github/workflows/[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.(?!\.))*\.ya?ml)\@main\2(?=(?:[ \t]+\#.*|[ \t]*)\r?$)#$1$2\$/$3$2# }' "$wf"
+            fi
+          }
+
+          # Self-test: prove job-level first-party @main workflows localize while step/action/other refs stay untouched.
+          lt="$RUNNER_TEMP/policy-lint-localize-selftest.yml"
+          cat <<'EOF' > "$lt"
+          jobs:
+            ok_unquoted:
+              uses: emberdotlink/.github/.github/workflows/pr-hygiene.yml@main # trailing
+            ok_quoted:
+              uses: "emberdotlink/.github/.github/workflows/oci-arm64-smoke.yaml@main"
+            bad_step:
+              steps:
+                - uses: emberdotlink/.github/.github/workflows/pr-hygiene.yml@main
+            bad_action:
+              uses: emberdotlink/.github/actions/demo@main
+            bad_ref:
+              uses: emberdotlink/.github/.github/workflows/pr-hygiene.yml@v1
+            bad_repo:
+              uses: emberdotlink/other/.github/workflows/pr-hygiene.yml@main
+            bad_traversal:
+              uses: emberdotlink/.github/.github/workflows/a..b.yml@main
+          EOF
+          localize_workflow "$lt"
+          test "$(grep -Ec 'uses: "?\$/\.github/workflows/' "$lt")" -eq 2 || { echo "::error title=policy-lint/self-test::expected exactly 2 localized first-party @main workflow refs."; cat "$lt"; exit 1; }
+          test "$(grep -Ec '@main|@v1' "$lt")" -eq 5 || { echo "::error title=policy-lint/self-test::non-allowlisted ref was unexpectedly rewritten."; cat "$lt"; exit 1; }
+          rm -f "$lt"
+
+          if [ -d .github/workflows ]; then
+            while IFS= read -r -d '' wf; do
+              localize_workflow "$wf"
+            done < <(find .github/workflows -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print0)
+          fi
+
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        if: ${{ !cancelled() && (success() || failure()) && steps.stage.outcome == 'success' && steps.stage.outputs.staged != '0' && steps.localize.outcome == 'success' }}
         with:
           version: 1.33.1
           config: ${{ runner.temp }}/zizmor.yml
