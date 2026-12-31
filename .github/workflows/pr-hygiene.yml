@@ -1,16 +1,17 @@
 name: pr-hygiene
 
-# PR hygiene for emberdotlink repos: structural PR-body checks plus validation
-# of every issue link a PR chooses to include. A PR needs no issue link.
+# PR hygiene for public emberdotlink repos: structural PR-body checks plus
+# validation of every issue link a PR chooses to include. A PR needs no issue link.
 #
-# Organization ruleset workflow for public emberdotlink repositories: runs on
-# pull requests and merge groups using only the read-only GITHUB_TOKEN (zero
-# secrets, fork-PR safe) and enforces same-repo issue references only.
-#
-# A ruleset run receives no inputs and ignores event filters (pr_hygiene.py
-# reads the live PR body directly).
+# Called via `workflow_call` at `@main` from public repo `.github/workflows/pr-hygiene.yml`
+# callers (so `pull_request: [opened, edited, synchronize, reopened, labeled, ready_for_review]`
+# re-runs automatically on PR body/label edits and `gh run view --log-failed` works natively),
+# using only the read-only GITHUB_TOKEN (zero secrets, fork-PR safe) and enforcing same-repo
+# issue references only.
 on:
+  workflow_call:
   pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, ready_for_review]
   merge_group:
 
 permissions: {}
@@ -949,19 +950,27 @@ jobs:
               summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
               if not summary_path:
                   return
-              payload = [
-                  {
-                      "passed": o.passed,
-                      "classification": o.classification,
-                      "metrics": o.metrics,
-                      "errors": [{"code": c, "message": m} for c, m in o.errors],
-                  }
-                  for o in outcomes
-              ]
+
+              def md_cell(text: str) -> str:
+                  return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+              all_passed = all(o.passed for o in outcomes)
+              lines = [f"### PR Hygiene Gate — {'PASS' if all_passed else 'FAIL'}", ""]
+              if all_passed:
+                  for o in outcomes:
+                      pr_num = o.metrics.get("pr_number", "?")
+                      files = o.metrics.get("changed_files", 0)
+                      gross = o.metrics.get("gross_lines", 0)
+                      lines.append(f"- PR #{pr_num}: `{o.classification}` ({files} files, {gross} changed lines)")
+              else:
+                  lines.extend(["| PR | Code | Details |", "| --- | --- | --- |"])
+                  for o in outcomes:
+                      pr_num = o.metrics.get("pr_number", "?")
+                      for code, msg in o.errors:
+                          lines.append(f"| #{pr_num} | `{md_cell(code)}` | {md_cell(msg)} |")
+              lines.append("")
               with open(summary_path, "a", encoding="utf-8") as fh:
-                  fh.write("### PR Hygiene Gate\n\n```json\n")
-                  fh.write(json.dumps(payload, indent=2))
-                  fh.write("\n```\n")
+                  fh.write("\n".join(lines))
 
 
           def run_self_test() -> int:
@@ -1386,6 +1395,33 @@ jobs:
                   check_case("unreadable live PR fails closed", False, "no error raised")
               except RuntimeError:
                   check_case("unreadable live PR fails closed", True)
+
+              # 16. GITHUB_STEP_SUMMARY renders concise Markdown table on failure and pass summary on success.
+              with tempfile.TemporaryDirectory(prefix="pr-hygiene-summary-") as tmp:
+                  summary_file = Path(tmp) / "summary.md"
+                  old_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+                  os.environ["GITHUB_STEP_SUMMARY"] = str(summary_file)
+                  try:
+                      fail_outcome = CheckOutcome(
+                          passed=False,
+                          classification="failed",
+                          errors=[("HYGIENE-BODY-HEADINGS", "Missing ## Why | fix it")],
+                          metrics={"pr_number": 111},
+                      )
+                      write_summary([fail_outcome])
+                      summary_text = summary_file.read_text(encoding="utf-8")
+                      check_case(
+                          "step summary renders Markdown table with escaped pipe on failure",
+                          "### PR Hygiene Gate — FAIL" in summary_text
+                          and "| #111 | `HYGIENE-BODY-HEADINGS` | Missing ## Why \\| fix it |" in summary_text
+                          and "```json" not in summary_text,
+                          summary_text,
+                      )
+                  finally:
+                      if old_summary is None:
+                          os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                      else:
+                          os.environ["GITHUB_STEP_SUMMARY"] = old_summary
 
               print(f"pr_hygiene self-test: {len(failures)} failure(s)")
               return 1 if failures else 0
