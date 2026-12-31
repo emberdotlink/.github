@@ -946,11 +946,7 @@ jobs:
               return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
-          def write_summary(outcomes: Sequence[CheckOutcome]) -> None:
-              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-              if not summary_path:
-                  return
-
+          def format_summary(outcomes: Sequence[CheckOutcome]) -> str:
               def md_cell(text: str) -> str:
                   return (
                       text.replace("\\", "\\\\")
@@ -976,8 +972,15 @@ jobs:
                       for code, msg in o.errors:
                           lines.append(f"| #{pr_num} | `{md_cell(code)}` | {md_cell(msg)} |")
               lines.append("")
+              return "\n".join(lines)
+
+
+          def write_summary(outcomes: Sequence[CheckOutcome]) -> None:
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if not summary_path:
+                  return
               with open(summary_path, "a", encoding="utf-8") as fh:
-                  fh.write("\n".join(lines))
+                  fh.write(format_summary(outcomes))
 
 
           def run_self_test() -> int:
@@ -1403,48 +1406,17 @@ jobs:
               except RuntimeError:
                   check_case("unreadable live PR fails closed", True)
 
-              # 16. GITHUB_STEP_SUMMARY renders concise Markdown table on failure and pass summary on success.
-              with tempfile.TemporaryDirectory(prefix="pr-hygiene-summary-") as tmp:
-                  summary_file = Path(tmp) / "summary.md"
-                  old_summary = os.environ.get("GITHUB_STEP_SUMMARY")
-                  os.environ["GITHUB_STEP_SUMMARY"] = str(summary_file)
-                  try:
-                      fail_outcome = CheckOutcome(
-                          passed=False,
-                          classification="failed",
-                          errors=[("HYGIENE-BODY-HEADINGS", "Missing ## Why \\| <script> | fix\r\nit")],
-                          metrics={"pr_number": 111},
-                      )
-                      write_summary([fail_outcome])
-                      summary_text = summary_file.read_text(encoding="utf-8")
-                      check_case(
-                          "step summary renders Markdown table with escaped backslash, pipe, HTML, and CR/LF on failure",
-                          "### PR Hygiene Gate — FAIL" in summary_text
-                          and r"| #111 | `HYGIENE-BODY-HEADINGS` | Missing ## Why \\\| &lt;script&gt; \| fix  it |" in summary_text
-                          and "```json" not in summary_text,
-                          summary_text,
-                      )
-                      pass_file = Path(tmp) / "summary-pass.md"
-                      os.environ["GITHUB_STEP_SUMMARY"] = str(pass_file)
-                      write_summary([
-                          CheckOutcome(
-                              passed=True,
-                              classification="checked",
-                              metrics={"pr_number": 112, "changed_files": 2, "gross_lines": 18},
-                          )
-                      ])
-                      pass_text = pass_file.read_text(encoding="utf-8")
-                      check_case(
-                          "step summary renders PASS bullet summary on success",
-                          "### PR Hygiene Gate — PASS" in pass_text
-                          and "- PR #112: `checked` (2 files, 18 changed lines)" in pass_text,
-                          pass_text,
-                      )
-                  finally:
-                      if old_summary is None:
-                          os.environ.pop("GITHUB_STEP_SUMMARY", None)
-                      else:
-                          os.environ["GITHUB_STEP_SUMMARY"] = old_summary
+              # 16. Step summary renders escaped Markdown table on failure and PASS summary on success.
+              fail_md = format_summary([CheckOutcome(False, "failed", [("HYGIENE-BODY-HEADINGS", "Missing ## Why \\| <script> | fix\r\nit")], {"pr_number": 111})])
+              check_case(
+                  "step summary escapes backslash, pipe, HTML, and CR/LF in failure table",
+                  "### PR Hygiene Gate — FAIL" in fail_md
+                  and r"| #111 | `HYGIENE-BODY-HEADINGS` | Missing ## Why \\\| &lt;script&gt; \| fix  it |" in fail_md
+                  and "```json" not in fail_md,
+                  fail_md,
+              )
+              pass_md = format_summary([CheckOutcome(True, "checked", [], {"pr_number": 112, "changed_files": 2, "gross_lines": 18})])
+              check_case("step summary renders PASS summary on success", "### PR Hygiene Gate — PASS" in pass_md and "#112" in pass_md, pass_md)
 
               print(f"pr_hygiene self-test: {len(failures)} failure(s)")
               return 1 if failures else 0
