@@ -1,6 +1,6 @@
 name: check
 
-# Repo-local CI tests for emberdotlink/.github workflows (runs on this repo only, never on consumers).
+# Repo-local CI guardrails for emberdotlink/.github (clean public subset of the org workflow test pattern).
 on:
   pull_request:
   workflow_dispatch:
@@ -23,121 +23,27 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify policy-lint rules and prepare localized zizmor fixtures
-        run: |
-          set -euo pipefail
-          wf=".github/workflows/policy-lint.yml"
-          policy_step=$(yq -r '.jobs["policy-lint"].steps[] | select(.name == "Policy rules") | .run' "$wf")
-          localize_step=$(yq -r '.jobs["policy-lint"].steps[] | select(.name == "Localize first-party @main reusable workflow refs") | .run' "$wf")
-          test -n "$policy_step" && test -n "$localize_step"
-
-          # 1. Policy rules must fire on all 4 violation families.
-          rules_dir="$RUNNER_TEMP/pl-rules"
-          mkdir -p "$rules_dir/.github/workflows"
-          {
-            printf '# ziz%s: ign%s[unpinned-uses] x\n' mor ore
-            cat <<'EOF'
-          x-img: &img docker://alpine:3.20
-          jobs:
-            j:
-              container: node:20
-              services: !x
-                db:
-                  image: postgres:16
-          EOF
-            printf '      cache: $%s fromJSON(\x27{"image":"redis:7"}\x27) }}\n' '{{'
-            cat <<'EOF'
-              steps:
-                - uses: *img
-                  with: !x
-                    !x Persist-Credentials: true
-          EOF
-          } > "$rules_dir/.github/workflows/bad.yml"
-          if out=$(cd "$rules_dir" && bash -c "$policy_step" 2>&1); then
-            echo "Policy rules unexpectedly passed"
-            exit 1
-          fi
-          for rule in no-ignore checkout-credentials docker-pin container-pin; do
-            grep -q "title=policy-lint/${rule}::" <<<"$out" || { echo "Missing rule failure: ${rule}"; printf '%s\n' "$out"; exit 1; }
-          done
-
-          # 2. Localize allow + deny fixtures with the real policy-lint step before running zizmor end-to-end.
-          cat <<'EOF' > "$RUNNER_TEMP/zizmor.yml"
-          rules:
-            unpinned-uses:
-              config:
-                policies:
-                  "*": hash-pin
-          EOF
-
-          allow_dir="$RUNNER_TEMP/pl-allow"
-          mkdir -p "$allow_dir/.github/workflows"
-          cat <<'EOF' > "$allow_dir/.github/workflows/allow.yml"
-          name: allow
-          on: pull_request
-          permissions: {}
-          jobs:
-            ok_unquoted:
-              permissions:
-                contents: read
-              uses: emberdotlink/.github/.github/workflows/pr-hygiene.yml@main # trailing
-            ok_quoted:
-              permissions:
-                contents: read
-              uses: "emberdotlink/.github/.github/workflows/oci-arm64-smoke.yaml@main"
-          EOF
-          (cd "$allow_dir" && bash -e -c "$localize_step")
-
-          deny_dir="$RUNNER_TEMP/pl-deny"
-          mkdir -p "$deny_dir/.github/workflows"
-          cat <<'EOF' > "$deny_dir/.github/workflows/deny.yml"
-          name: deny
-          on: pull_request
-          permissions: {}
-          jobs:
-            bad_step:
-              runs-on: ubuntu-slim
-              permissions:
-                contents: read
-              steps:
-                - uses: emberdotlink/.github/.github/workflows/pr-hygiene.yml@main
-            bad_action:
-              permissions:
-                contents: read
-              uses: emberdotlink/.github/actions/demo@main
-            bad_ref:
-              permissions:
-                contents: read
-              uses: emberdotlink/.github/.github/workflows/pr-hygiene.yml@v1
-            bad_repo:
-              permissions:
-                contents: read
-              uses: emberdotlink/other/.github/workflows/pr-hygiene.yml@main
-            bad_traversal:
-              permissions:
-                contents: read
-              uses: emberdotlink/.github/.github/workflows/a..b.yml@main
-          EOF
-          (cd "$deny_dir" && bash -e -c "$localize_step")
+      - name: Run policy-lint rule and localization tests
+        run: python3 scripts/test_policy_lint.py --write-zizmor-fixtures "$RUNNER_TEMP/pl-fixtures"
 
       - name: Zizmor accepts localized first-party @main workflows
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
-          inputs: ${{ runner.temp }}/pl-allow/.github/workflows/allow.yml
-          config: ${{ runner.temp }}/zizmor.yml
+          inputs: ${{ runner.temp }}/pl-fixtures/allow/.github/workflows/allow.yml
+          config: ${{ runner.temp }}/pl-fixtures/zizmor.yml
           version: 1.33.1
           strict-collection: true
           online-audits: false
           advanced-security: false
           color: false
 
-      - name: Zizmor audits non-allowlisted refs
+      - name: Zizmor rejects non-allowlisted refs
         id: deny-zizmor
         continue-on-error: true
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
-          inputs: ${{ runner.temp }}/pl-deny/.github/workflows/deny.yml
-          config: ${{ runner.temp }}/zizmor.yml
+          inputs: ${{ runner.temp }}/pl-fixtures/deny/.github/workflows/deny.yml
+          config: ${{ runner.temp }}/pl-fixtures/zizmor.yml
           version: 1.33.1
           strict-collection: true
           online-audits: false
@@ -145,6 +51,8 @@ jobs:
           color: false
 
       - name: Require all 5 non-allowlisted refs to fail unpinned-uses
+        env:
+          DENY_OUTCOME: ${{ steps.deny-zizmor.outcome }}
         run: |
-          test "${{ steps.deny-zizmor.outcome }}" = "failure"
+          test "$DENY_OUTCOME" = "failure"
           test "$(grep -c '^error\[unpinned-uses\]' "$RUNNER_TEMP/zizmor")" -eq 5
