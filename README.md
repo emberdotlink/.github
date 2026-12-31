@@ -15,3 +15,4 @@ Organization-wide community health files and shareable Renovate presets for `emb
 - `.github/workflows/oci-arm64-ecr.yml`: Native `linux/arm64` OCI build, GitHub OIDC Amazon ECR push (`push`/`workflow_dispatch` on default branch only), configurable BuildKit `cache_mode` (`min`/`max`), and SLSA build provenance attestation.
 - `.github/workflows/policy-lint.yml`: Public organization workflow-security and 40-hex SHA pin lint (`zizmor` + YAML policy checks, fork-PR safe) for `emberdotlink/.github` and public organization repositories; allows direct job-level `@main` refs for first-party reusable workflows in `emberdotlink/.github` (protected by org `block-main-tag` ruleset).
 - `.github/workflows/pr-hygiene.yml`: Read-only, zero-secret PR body and same-repo issue-link hygiene workflow for public repositories (fork-PR safe).
+- `.github/workflows/check.yml`: Repo-local CI tests for `policy-lint.yml` rules and end-to-end `zizmor` localization fixtures.
