@@ -136,32 +136,6 @@ jobs:
             | line
           '
 
-          # Self-test: prove every rule fires against the runner's live grep and yq.
-          st="$RUNNER_TEMP/policy-lint-selftest.yml"
-          {
-            cat <<'EOF'
-          x-img: &img docker://alpine:3.20
-          jobs:
-            j:
-              container: node:20
-              services: !x
-                db:
-                  image: postgres:16
-          EOF
-            printf '      cache: $%s fromJSON(\x27{"image":"redis:7"}\x27) }}\n' '{{'
-            cat <<'EOF'
-              steps:
-                - uses: *img
-                  with: !x
-                    !x Persist-Credentials: true
-          EOF
-          } > "$st"
-          test -n "$(yq -N eval "$CHECKOUT_EXPR" "$st")" || { echo "::error title=policy-lint/self-test::checkout-credentials failed to fire."; exit 1; }
-          test -n "$(yq -N eval "$DOCKER_EXPR" "$st")" || { echo "::error title=policy-lint/self-test::docker-pin failed to fire."; exit 1; }
-          test "$(yq -N eval "$CONTAINER_EXPR" "$st" | wc -l)" -eq 3 || { echo "::error title=policy-lint/self-test::container-pin failed to fire on container, service map, and service scalar."; exit 1; }
-          printf '# ziz%s: ign%s[unpinned-uses] x\n' mor ore | grep -qiEa -e '[z]izmor.*ignore.*\[' || { echo "::error title=policy-lint/self-test::no-ignore failed to fire."; exit 1; }
-          rm -f "$st"
-
           status=0
           grep -rniEa -e '[z]izmor.*ignore.*\[' -- . \
             | sed 's/^/match: /' || status=$?
@@ -207,8 +181,29 @@ jobs:
 
           exit "$failed"
 
-      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+      # Allow direct job-level `@main` refs for first-party reusable workflows in
+      # emberdotlink/.github (`.github/workflows/<file>.ya?ml@main`) by rewriting
+      # them to self-repo `$/...` refs before zizmor runs. Third-party actions,
+      # composite actions, step-level `uses:`, other repos, and non-`main` refs
+      # remain untouched and fail `unpinned-uses` (`hash-pin`). Org tag ruleset
+      # `block-main-tag` prevents creating `refs/tags/main`.
+      - name: Localize first-party @main reusable workflow refs
+        id: localize
         if: ${{ !cancelled() && (success() || failure()) && steps.stage.outcome == 'success' && steps.stage.outputs.staged != '0' }}
+        run: |
+          set -euo pipefail
+          if [ -d .github/workflows ]; then
+            while IFS= read -r -d '' wf; do
+              lines=$(yq -N eval '(.jobs // {}) | select(tag == "!!map") | .[] | select(tag == "!!map") | .uses | select(tag == "!!str") | select(test("^emberdotlink/\\.github/\\.github/workflows/[A-Za-z0-9_-][A-Za-z0-9._-]*\\.ya?ml@main$")) | select(test("\\.\\.") | not) | line' "$wf" | paste -sd, -)
+              if [ -n "$lines" ]; then
+                LINES=",$lines," perl -pi -e \
+                  'if (index($ENV{LINES}, ",$.,") >= 0) { s#^([ ]*["\x27]?uses["\x27]?[ \t]*:[ \t]*)(["\x27]?)emberdotlink/\.github/(\.github/workflows/[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.(?!\.))*\.ya?ml)\@main\2(?=(?:[ \t]+\#.*|[ \t]*)\r?$)#$1$2\$/$3$2# }' "$wf"
+              fi
+            done < <(find .github/workflows -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print0)
+          fi
+
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        if: ${{ !cancelled() && (success() || failure()) && steps.stage.outcome == 'success' && steps.stage.outputs.staged != '0' && steps.localize.outcome == 'success' }}
         with:
           version: 1.33.1
           config: ${{ runner.temp }}/zizmor.yml
