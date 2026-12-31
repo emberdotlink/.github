@@ -1,0 +1,173 @@
+name: Pulumi Preview Summary
+description: Fail-closed Pulumi preview change detector, destructive-change warning, and Markdown diff summary generator
+
+inputs:
+  plan-path:
+    description: Path to the saved Pulumi plan JSON (`pulumi preview --save-plan`)
+    required: true
+  preview-path:
+    description: Path to the captured Pulumi preview stdout/stderr file
+    required: true
+  exit-code:
+    description: Exit status of `pulumi preview`
+    required: false
+    default: "0"
+  stack-dir:
+    description: Repository-relative Pulumi project directory (e.g. `apps/aws/identity`)
+    required: true
+  pulumi-stack:
+    description: Pulumi stack name (e.g. `live`, `nonprod`)
+    required: true
+  stack-name:
+    description: Optional logical stack name for heading and PR comment marker (e.g. `identity`)
+    required: false
+    default: ""
+  apply-job:
+    description: Optional downstream apply job name shown in status notices (e.g. `apply-nonprod`)
+    required: false
+    default: ""
+  always-write-summary:
+    description: Set to "true" to write a step summary even on provable no-op previews
+    required: false
+    default: "false"
+  comment-file:
+    description: Optional path to write PR comment Markdown (with marker and approval link) when changes are detected; removed if stale on no-op or failure
+    required: false
+    default: ""
+  post-pr-comment:
+    description: Set to "true" to post or update a PR preview comment on push events when changes are detected (uses GITHUB_TOKEN / github-actions[bot]; requires pull-requests write permission)
+    required: false
+    default: "false"
+  github-token:
+    description: 'GitHub token used when post-pr-comment is "true" (defaults to github.token; must act as github-actions[bot] with pull-requests: write for idempotent updates)'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  has_changes:
+    description: '"true" when changes are detected or preview analysis fails closed; "false" on provable no-op or preview failure'
+    value: ${{ steps.summarize.outputs.has_changes }}
+  has_destructive:
+    description: '"true" when replace or delete operations are detected'
+    value: ${{ steps.summarize.outputs.has_destructive }}
+
+runs:
+  using: composite
+  steps:
+    - name: Analyze Pulumi preview and render summary
+      id: summarize
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_PLAN_PATH: ${{ inputs.plan-path }}
+        INPUT_PREVIEW_PATH: ${{ inputs.preview-path }}
+        INPUT_EXIT_CODE: ${{ inputs.exit-code }}
+        INPUT_STACK_DIR: ${{ inputs.stack-dir }}
+        INPUT_PULUMI_STACK: ${{ inputs.pulumi-stack }}
+        INPUT_STACK_NAME: ${{ inputs.stack-name }}
+        INPUT_APPLY_JOB: ${{ inputs.apply-job }}
+        INPUT_ALWAYS_WRITE_SUMMARY: ${{ inputs.always-write-summary }}
+        INPUT_COMMENT_FILE: ${{ inputs.comment-file }}
+        INPUT_POST_PR_COMMENT: ${{ inputs.post-pr-comment }}
+        COMMIT_SHA: ${{ github.sha }}
+        EVENT_NAME: ${{ github.event_name }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        set -euo pipefail
+
+        preview_ok="false"
+        if [[ "${INPUT_EXIT_CODE}" =~ ^[0-9]+$ ]] && [ "${INPUT_EXIT_CODE}" -eq 0 ]; then
+          preview_ok="true"
+        fi
+
+        comment_file="${INPUT_COMMENT_FILE}"
+        auto_comment_file=""
+        if [ -z "${comment_file}" ] && [ "${INPUT_POST_PR_COMMENT}" = "true" ] && [ "${EVENT_NAME}" = "push" ]; then
+          auto_comment_file="$(mktemp "${RUNNER_TEMP:-/tmp}/iac-preview-comment.XXXXXX")"
+          comment_file="${auto_comment_file}"
+        fi
+
+        node_rc=0
+        output="$(node "${ACTION_PATH}/pulumi-preview-summary.mjs" \
+          --plan="${INPUT_PLAN_PATH}" \
+          --preview="${INPUT_PREVIEW_PATH}" \
+          --rc="${INPUT_EXIT_CODE}" \
+          --stack-name="${INPUT_STACK_NAME}" \
+          --stack-dir="${INPUT_STACK_DIR}" \
+          --pulumi-stack="${INPUT_PULUMI_STACK}" \
+          --commit-sha="${COMMIT_SHA}" \
+          --event-name="${EVENT_NAME}" \
+          --run-url="${RUN_URL}" \
+          --apply-job="${INPUT_APPLY_JOB}" \
+          --always-write-summary="${INPUT_ALWAYS_WRITE_SUMMARY}" \
+          --summary-out="${GITHUB_STEP_SUMMARY:-}" \
+          --comment-out="${comment_file}")" || node_rc=$?
+
+        parsed_ok="false"
+        if [ "${preview_ok}" != "true" ]; then
+          has_changes="false"
+          has_destructive="false"
+        else
+          # Fail closed to has_changes=true if the analyzer crashes or emits unexpected output.
+          has_changes="true"
+          has_destructive="false"
+          if [ "${node_rc}" -ne 0 ]; then
+            echo "::warning::pulumi-preview-summary.mjs exited with status ${node_rc}; failing closed to has_changes=true." >&2
+          else
+            parsed_changes=""
+            parsed_destructive=""
+            while IFS='=' read -r k v; do
+              case "${k}" in
+                has_changes) parsed_changes="${v}" ;;
+                has_destructive) parsed_destructive="${v}" ;;
+              esac
+            done <<< "${output}"
+
+            if { [ "${parsed_changes}" = "true" ] || [ "${parsed_changes}" = "false" ]; } \
+              && { [ "${parsed_destructive}" = "true" ] || [ "${parsed_destructive}" = "false" ]; }; then
+              has_changes="${parsed_changes}"
+              has_destructive="${parsed_destructive}"
+              parsed_ok="true"
+            else
+              echo "::warning::unexpected analyzer output (has_changes='${parsed_changes}', has_destructive='${parsed_destructive}'); failing closed to has_changes=true." >&2
+            fi
+          fi
+        fi
+
+        if [ "${preview_ok}" != "true" ] || [ "${node_rc}" -ne 0 ] || [ "${parsed_ok}" != "true" ] || [ "${has_changes}" != "true" ]; then
+          if [ -n "${comment_file}" ]; then
+            rm -f -- "${comment_file}"
+          fi
+          auto_comment_file=""
+        fi
+
+        {
+          echo "has_changes=${has_changes}"
+          echo "has_destructive=${has_destructive}"
+          echo "auto_comment_file=${auto_comment_file}"
+        } >> "${GITHUB_OUTPUT}"
+
+    - name: Post or update PR preview summary comment
+      if: inputs.post-pr-comment == 'true' && github.event_name == 'push' && steps.summarize.outputs.has_changes == 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        EVENT_NAME: ${{ github.event_name }}
+        COMMIT_SHA: ${{ github.sha }}
+        INPUT_STACK_NAME: ${{ inputs.stack-name }}
+        INPUT_STACK_DIR: ${{ inputs.stack-dir }}
+        INPUT_PULUMI_STACK: ${{ inputs.pulumi-stack }}
+        INPUT_COMMENT_FILE: ${{ inputs.comment-file }}
+        AUTO_COMMENT_FILE: ${{ steps.summarize.outputs.auto_comment_file }}
+      run: |
+        set -euo pipefail
+        trap 'if [ -n "${AUTO_COMMENT_FILE:-}" ]; then rm -f -- "${AUTO_COMMENT_FILE}"; fi' EXIT
+
+        node "${ACTION_PATH}/post-pr-comment.mjs" \
+          --event-name="${EVENT_NAME}" \
+          --commit-sha="${COMMIT_SHA}" \
+          --stack-name="${INPUT_STACK_NAME}" \
+          --stack-dir="${INPUT_STACK_DIR}" \
+          --pulumi-stack="${INPUT_PULUMI_STACK}" \
+          --comment-file="${INPUT_COMMENT_FILE:-${AUTO_COMMENT_FILE}}"
