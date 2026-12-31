@@ -29,6 +29,7 @@ jobs:
           wf=".github/workflows/policy-lint.yml"
           policy_step=$(yq -r '.jobs["policy-lint"].steps[] | select(.name == "Policy rules") | .run' "$wf")
           localize_step=$(yq -r '.jobs["policy-lint"].steps[] | select(.name == "Localize first-party @main reusable workflow refs") | .run' "$wf")
+          test -n "$policy_step" && test -n "$localize_step"
 
           # 1. Policy rules must fire on all 4 violation families.
           rules_dir="$RUNNER_TEMP/pl-rules"
@@ -52,7 +53,10 @@ jobs:
                     !x Persist-Credentials: true
           EOF
           } > "$rules_dir/.github/workflows/bad.yml"
-          out=$(cd "$rules_dir" && bash -c "$policy_step" 2>&1) && { echo "Policy rules unexpectedly passed"; exit 1; } || true
+          if out=$(cd "$rules_dir" && bash -c "$policy_step" 2>&1); then
+            echo "Policy rules unexpectedly passed"
+            exit 1
+          fi
           for rule in no-ignore checkout-credentials docker-pin container-pin; do
             grep -q "title=policy-lint/${rule}::" <<<"$out" || { echo "Missing rule failure: ${rule}"; printf '%s\n' "$out"; exit 1; }
           done
@@ -128,6 +132,7 @@ jobs:
           color: false
 
       - name: Zizmor audits non-allowlisted refs
+        id: deny-zizmor
         continue-on-error: true
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
@@ -140,4 +145,6 @@ jobs:
           color: false
 
       - name: Require all 5 non-allowlisted refs to fail unpinned-uses
-        run: test "$(grep -c '^error\[unpinned-uses\]' "$RUNNER_TEMP/zizmor")" -eq 5
+        run: |
+          test "${{ steps.deny-zizmor.outcome }}" = "failure"
+          test "$(grep -c '^error\[unpinned-uses\]' "$RUNNER_TEMP/zizmor")" -eq 5
