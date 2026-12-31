@@ -87,11 +87,17 @@ def check_static_invariants(doc: dict) -> list[str]:
         if ca.get("required") is not False:
             errors.append("context_artifact must be required: false")
 
-    # Assert defaults on archive_subdir and context_artifact
+    # Assert defaults on archive_subdir, context_artifact, context_artifact_id, and cache_mode
     if inputs.get("archive_subdir", {}).get("default") != "":
         errors.append('archive_subdir must have default: ""')
     if inputs.get("context_artifact", {}).get("default") != "":
         errors.append('context_artifact must have default: ""')
+    ca_id = inputs.get("context_artifact_id")
+    if ca_id is None or ca_id.get("type") != "string" or ca_id.get("required") is not False or ca_id.get("default") != "":
+        errors.append('context_artifact_id must be optional string with default ""')
+    cm = inputs.get("cache_mode")
+    if cm is None or cm.get("type") != "string" or cm.get("required") is not False or cm.get("default") != "max":
+        errors.append('cache_mode must be optional string with default "max"')
 
     # Workflow-level permissions
     if doc.get("permissions") != {"contents": "read"}:
@@ -137,8 +143,8 @@ def check_static_invariants(doc: dict) -> list[str]:
         if not str(dl.get("uses", "")).startswith("actions/download-artifact@"):
             errors.append(f"download step must use actions/download-artifact: {dl.get('uses')}")
         cond = dl.get("if", "")
-        if "inputs.context_artifact" not in cond:
-            errors.append(f"download-artifact if condition must check inputs.context_artifact: {cond}")
+        if "inputs.context_artifact" not in cond or "inputs.context_artifact_id == ''" not in cond:
+            errors.append(f"download-artifact if condition must gate on empty context_artifact_id: {cond}")
         with_keys = set(dl.get("with", {}).keys())
         if with_keys != {"name", "path"}:
             errors.append(f"download-artifact must have only name+path, got {with_keys}")
@@ -158,10 +164,10 @@ def check_static_invariants(doc: dict) -> list[str]:
     elif indices != sorted(indices):
         errors.append(f"step ordering violated: {list(zip(ordered_steps, indices))}")
 
-    # Verify step must have if condition
+    # Verify step must have if condition covering both name and ID
     verify = get_step_by_name(steps, "Verify downloaded context artifact")
-    if verify and "inputs.context_artifact" not in verify.get("if", ""):
-        errors.append("Verify step must have if: inputs.context_artifact != ''")
+    if verify and ("inputs.context_artifact" not in verify.get("if", "") or "inputs.context_artifact_id" not in verify.get("if", "")):
+        errors.append("Verify step must check both inputs.context_artifact and inputs.context_artifact_id")
 
     # attest-build-provenance: must exist and run unconditionally (no if)
     attest = get_step_by_uses_prefix(steps, "actions/attest-build-provenance@")
@@ -173,7 +179,7 @@ def check_static_invariants(doc: dict) -> list[str]:
         if "if" in attest:
             errors.append("attest-build-provenance must run unconditionally (no if condition)")
 
-    # Build step must pass context and file from meta outputs
+    # Build step must pass context, file, and cache_mode from meta outputs
     build = get_step_by_name(steps, "Build and push native linux/arm64 OCI image")
     if build is not None:
         build_with = build.get("with", {})
@@ -181,6 +187,8 @@ def check_static_invariants(doc: dict) -> list[str]:
             errors.append(f"build step context mismatch: {build_with.get('context')}")
         if build_with.get("file") != "${{ steps.meta.outputs.build_file }}":
             errors.append(f"build step file mismatch: {build_with.get('file')}")
+        if "mode=${{ steps.meta.outputs.cache_mode }}" not in str(build_with.get("cache-to", "")):
+            errors.append(f"build step cache-to missing meta cache_mode: {build_with.get('cache-to')}")
 
     return errors
 
@@ -232,7 +240,7 @@ def run_meta(*, tmpdir: str, context: str = ".", dockerfile: str = "Dockerfile",
     # Create dockerfile if it looks like a valid relative file path (skip for
     # intentionally-bad values like ".", "..", absolute paths, traversals)
     # and context_artifact is NOT set (proving meta doesn't depend on repo-root Dockerfile)
-    if (not context_artifact and dockerfile and not os.path.isabs(dockerfile)
+    if (not context_artifact and not context_artifact_id and dockerfile and not os.path.isabs(dockerfile)
             and dockerfile not in (".", "..")
             and "/../" not in f"/{dockerfile}/"):
         df_full = os.path.join(repo_dir, dockerfile)
@@ -349,7 +357,7 @@ def test_all(meta_script: str, verify_script: str) -> tuple[int, int]:
         ok("archive_subdir: no artifact_dir", "artifact_dir" not in outputs,
            f"got {outputs.get('artifact_dir')}")
 
-    # 3. Valid context_artifact (ember-substrate mcp-github style)
+    # 3. Valid context_artifact (example-app mcp-github style)
     with tempfile.TemporaryDirectory() as td:
         # Pre-populate a stale file inside the artifact dir to verify meta wipes it
         stale_dir = os.path.join(td, "oci-ctx-artifact")
@@ -359,7 +367,7 @@ def test_all(meta_script: str, verify_script: str) -> tuple[int, int]:
         r = run_meta(tmpdir=td,
                      repository="ember/ember-mcp-github",
                      cache_scope="ember/ember-mcp-github",
-                     session_prefix="ember-substrate-mcp-github",
+                     session_prefix="example-app-mcp-github",
                      context_artifact="mcp-github-ctx",
                      dockerfile="Dockerfile", script=meta_script)
         ok("context_artifact meta validation passes", r.returncode == 0, r.stderr)
@@ -583,6 +591,34 @@ def test_all(meta_script: str, verify_script: str) -> tuple[int, int]:
         )
         ok("reject empty ARTIFACT_DIR", rv.returncode != 0,
            f"exit={rv.returncode}")
+
+    # 16. context_artifact_id validation and mutual exclusion
+    with tempfile.TemporaryDirectory() as td:
+        r = run_meta(tmpdir=td, context_artifact_id="123456789", script=meta_script)
+        ok("valid context_artifact_id alone succeeds", r.returncode == 0, r.stderr)
+        out = parse_github_output(os.path.join(td, "github_output"))
+        ok("context_artifact_id sets artifact_dir", out.get("artifact_dir") == os.path.join(td, "oci-ctx-artifact"), str(out))
+    for bad_id in ("abc123", "1" * 21, "123;id"):
+        with tempfile.TemporaryDirectory() as td:
+            r = run_meta(tmpdir=td, context_artifact_id=bad_id, script=meta_script)
+            ok(f"reject invalid context_artifact_id ({bad_id[:10]})", r.returncode != 0, f"exit={r.returncode}")
+    with tempfile.TemporaryDirectory() as td:
+        r = run_meta(tmpdir=td, context_artifact_id="12345", archive_subdir="sub", script=meta_script)
+        ok("reject context_artifact_id + archive_subdir", r.returncode != 0, f"exit={r.returncode}")
+    with tempfile.TemporaryDirectory() as td:
+        r = run_meta(tmpdir=td, context_artifact_id="12345", context="./sub", script=meta_script)
+        ok("reject context_artifact_id + custom context", r.returncode != 0, f"exit={r.returncode}")
+
+    # 17. cache_mode validation and output emission
+    for mode in ("min", "max"):
+        with tempfile.TemporaryDirectory() as td:
+            r = run_meta(tmpdir=td, cache_mode=mode, script=meta_script)
+            ok(f"cache_mode={mode} succeeds", r.returncode == 0, r.stderr)
+            out = parse_github_output(os.path.join(td, "github_output"))
+            ok(f"cache_mode={mode} emitted", out.get("cache_mode") == mode, str(out))
+    with tempfile.TemporaryDirectory() as td:
+        r = run_meta(tmpdir=td, cache_mode="bogus", script=meta_script)
+        ok("reject invalid cache_mode", r.returncode != 0, f"exit={r.returncode}")
 
     return passed, failed
 

@@ -34,6 +34,7 @@ jobs:
           fetch-depth: 0
 
       - name: Checkout canonical pr_hygiene.py from emberdotlink/.github
+        id: canonical-script
         if: >-
           github.repository != 'emberdotlink/.github' ||
           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != 'emberdotlink/.github')
@@ -43,18 +44,19 @@ jobs:
           ref: main
           path: pr-hygiene-tooling
           sparse-checkout: scripts/pr_hygiene.py
+          sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - name: Enforce PR Hygiene
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          GITHUB_ACTOR: ${{ github.actor }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
+          CANONICAL_OUTCOME: ${{ steps.canonical-script.outcome }}
         run: |
           set -euo pipefail
-          if [ -f pr-hygiene-tooling/scripts/pr_hygiene.py ]; then
+          if [ "$CANONICAL_OUTCOME" != "skipped" ]; then
             script=pr-hygiene-tooling/scripts/pr_hygiene.py
+            test -f "$script" || { echo "::error title=PR Hygiene Gate Failed::Canonical $script missing after checkout"; exit 2; }
           else
             script=target-repo/scripts/pr_hygiene.py
           fi

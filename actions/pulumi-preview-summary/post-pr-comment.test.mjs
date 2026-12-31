@@ -25,7 +25,7 @@ function withTempDir(fn) {
   const callPost = (overrides = {}) => {
     const logs = [], warnings = [];
     return postPrComment({
-      repo: "emberdotlink/infra", eventName: "push", commitSha: SHA,
+      repo: "example-org/iac", eventName: "push", commitSha: SHA,
       stackName: "identity", stackDir: "apps/aws/identity", pulumiStack: "live",
       commentFile: file, token: `${SECRET_TOKEN}\n`, apiBaseUrl: "https://api.github.test",
       log: (m) => logs.push(m), warn: (m) => warnings.push(m), ...overrides,
@@ -38,12 +38,12 @@ test("push selects latest merged PR, paginates /repositories/<id>, enforces line
   withTempDir(async ({ callPost }) => {
     const calls = [];
     const routes = {
-      [`GET https://api.github.test/repos/emberdotlink/infra/commits/${SHA}/pulls?per_page=100`]: jsonRes(
+      [`GET https://api.github.test/repos/example-org/iac/commits/${SHA}/pulls?per_page=100`]: jsonRes(
         [{ number: 99, merged_at: null }, { number: 12, merged_at: "2026-11-01T00:00:00Z" }],
         { link: '<https://api.github.test/repositories/555/commits/page2>; rel="next"' },
       ),
       "GET https://api.github.test/repositories/555/commits/page2": jsonRes([{ number: 42, merged_at: "2026-12-01T12:00:00Z" }]),
-      "GET https://api.github.test/repos/emberdotlink/infra/issues/42/comments?per_page=100": jsonRes([
+      "GET https://api.github.test/repos/example-org/iac/issues/42/comments?per_page=100": jsonRes([
         { id: 100, user: { login: "alice" }, body: "<!-- iac-preview:identity -->\nspoof" },
         { id: 101, user: { login: "github-actions[bot]" }, body: "<!-- iac-preview:identity-extra -->\nsibling" },
         { id: 102, user: { login: "github-actions[bot]" }, body: "quoted diff:\n<!-- iac-preview:identity -->\nend" },
@@ -52,7 +52,7 @@ test("push selects latest merged PR, paginates /repositories/<id>, enforces line
       "GET https://api.github.test/repositories/555/issues/42/comments?per_page=100&page=2": jsonRes([
         { id: 204, user: { login: "github-actions[bot]" }, body: "<!-- iac-preview:identity -->\nlatest" },
       ]),
-      "PATCH https://api.github.test/repos/emberdotlink/infra/issues/comments/204": jsonRes({ id: 204 }),
+      "PATCH https://api.github.test/repos/example-org/iac/issues/comments/204": jsonRes({ id: 204 }),
     };
     const { res, warnings } = await callPost({
       fetchImpl: async (url, init) => {
@@ -77,7 +77,7 @@ test("first-time POST uses stackDir:pulumiStack fallback marker from runPreviewS
     writeFileSync(previewFile, "Previewing:\n    ~ aws:eks/cluster:Cluster: (update)\nResources:\n    ~ 1 to update\n");
     runPreviewSummary({
       planPath: planFile, previewPath: previewFile, rc: "0", stackName: "", stackDir: "apps/aws/eks",
-      pulumiStack: "nonprod", commitSha: SHA, eventName: "push", runUrl: "https://github.com/emberdotlink/infra/actions/runs/9",
+      pulumiStack: "nonprod", commitSha: SHA, eventName: "push", runUrl: "https://github.com/example-org/iac/actions/runs/9",
       applyJob: "apply-nonprod", alwaysWriteSummary: false, summaryOut: "", commentOut: commentFile,
     });
 
@@ -92,7 +92,7 @@ test("first-time POST uses stackDir:pulumiStack fallback marker from runPreviewS
       },
     });
     assert.deepEqual(res, { action: "created", prNumber: 7, commentId: 301 });
-    assert.equal(calls.at(-1).url, "https://api.github.test/repos/emberdotlink/infra/issues/7/comments");
+    assert.equal(calls.at(-1).url, "https://api.github.test/repos/example-org/iac/issues/7/comments");
     assert.match(JSON.parse(calls.at(-1).body).body, /^<!-- iac-preview:apps\/aws\/eks:nonprod -->\n/);
 
     const skipCalls = [];
@@ -122,7 +122,7 @@ test("skips with zero HTTP calls on non-push events, missing/empty comment file,
 
     const cliOut = execFileSync(process.execPath, [
       SCRIPT_PATH, "--event-name=workflow_dispatch", `--commit-sha=${SHA}`, "--stack-name=identity", `--comment-file=${file}`,
-    ], { encoding: "utf8", env: { ...process.env, GITHUB_REPOSITORY: "emberdotlink/infra", GH_TOKEN: SECRET_TOKEN } });
+    ], { encoding: "utf8", env: { ...process.env, GITHUB_REPOSITORY: "example-org/iac", GH_TOKEN: SECRET_TOKEN } });
     assert.match(cliOut, /Skipping PR comment for event 'workflow_dispatch'/);
   }));
 

@@ -369,7 +369,7 @@ def validate_pr_body_structure(
                 errors.append(
                     (
                         "HYGIENE-PUBLIC-SAME-REPO",
-                        f"Public repo {pr.repo} forbids cross-repo ref '{m.group(0)}'. FIX: Remove foreign-repo references and explain the change directly for a public reader.",
+                        f"Public repo {pr.repo} forbids cross-repo references. FIX: Remove foreign-repo references and explain the change directly for a public reader.",
                     )
                 )
                 break
@@ -403,7 +403,7 @@ def is_bot_exempt(pr: PrContext, cfg: HygieneConfig, touched_paths: Sequence[str
         return False
     if pr.user_login not in cfg.bot_allowlist:
         return False
-    if pr.actor not in cfg.bot_allowlist:
+    if pr.actor not in cfg.bot_allowlist and pr.actor != "github-merge-queue[bot]":
         return False
     if not touched_paths:
         return False
@@ -473,7 +473,7 @@ def evaluate_pr(
                 errors.append(
                     (
                         "HYGIENE-PUBLIC-SAME-REPO",
-                        f"Public repo {pr.repo} forbids cross-repo ref '{raw_tok}'. "
+                        f"Public repo {pr.repo} forbids cross-repo references. "
                         "FIX: Remove cross-repo references and explain the change directly for a public reader.",
                     )
                 )
@@ -539,14 +539,40 @@ def _assert_safe_sha(label: str, sha: str) -> str:
     return s
 
 
-def git_diff_files(repo_dir: Path, base_sha: str, head_sha: str) -> list[FileDiff]:
+def git_diff_files(
+    repo_dir: Path,
+    base_sha: str,
+    head_sha: str,
+    pr_number: int | None = None,
+) -> list[FileDiff]:
     """Computes exact FileDiff records locally via git diff --numstat -z (no code execution)."""
     base = _assert_safe_sha("base", base_sha)
     head = _assert_safe_sha("head", head_sha)
+    if isinstance(pr_number, int) and pr_number > 0:
+        has_head = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "-C", str(repo_dir), "cat-file", "-e", f"{head}^{{commit}}"],
+            capture_output=True,
+        )
+        if has_head.returncode != 0:
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-C",
+                    str(repo_dir),
+                    "fetch",
+                    "--no-tags",
+                    "origin",
+                    f"refs/pull/{pr_number}/head",
+                ],
+                check=True,
+                capture_output=True,
+            )
     rev_range = f"{base}...{head}"
 
     num_proc = subprocess.run(
-        ["git", "-C", str(repo_dir), "diff", "--numstat", "-z", "-M", rev_range, "--"],
+        ["git", "-c", "core.fsmonitor=false", "-C", str(repo_dir), "diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "-M", rev_range, "--"],
         check=True,
         capture_output=True,
     )
@@ -707,76 +733,76 @@ def resolve_merge_group_prs(
     owner, name = repo.split("/", 1)
     pr_numbers: set[int] = set()
 
-    query = """
-    query($owner: String!, $name: String!, $expr: String!) {
-      repository(owner: $owner, name: $name) {
-        object(expression: $expr) {
-          ... on Commit {
-            associatedPullRequests(first: 20) {
-              nodes {
-                number
-                state
-              }
-            }
-          }
-        }
-      }
-    }
-    """
-    status, data = api_request(
-        f"{api_base}/graphql",
-        gh_token,
-        method="POST",
-        payload={"query": query, "variables": {"owner": owner, "name": name, "expr": head_sha}},
-    )
-    if status == 200 and isinstance(data, dict):
-        nodes = (
-            data.get("data", {})
-            .get("repository", {})
-            .get("object", {})
-            .get("associatedPullRequests", {})
-            .get("nodes", [])
-        )
-        for node in nodes or []:
-            if (
-                isinstance(node, dict)
-                and isinstance(node.get("number"), int)
-                and str(node.get("state", "")).upper() == "OPEN"
-            ):
-                pr_numbers.add(node["number"])
-
-    # Always walk commits in base_sha..head_sha so multi-PR merge_group batches never skip earlier PRs.
-    if rev_list_fn is not None:
-        commit_shas = rev_list_fn(repo_dir, base_sha, head_sha)
-    else:
-        rev_proc = subprocess.run(
-            ["git", "-C", str(repo_dir), "rev-list", f"{_assert_safe_sha('base', base_sha)}..{_assert_safe_sha('head', head_sha)}"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        commit_shas = [ln.strip() for ln in rev_proc.stdout.splitlines() if ln.strip()]
-
-    for sha in commit_shas:
-        st, items = api_request(f"{api_base}/repos/{repo}/commits/{sha}/pulls", gh_token)
-        if st == 200 and isinstance(items, list):
-            for item in items:
-                if (
-                    isinstance(item, dict)
-                    and isinstance(item.get("number"), int)
-                    and str(item.get("state", "")).lower() == "open"
-                ):
-                    pr_numbers.add(item["number"])
-
     # A squash merge queue writes new commits that commits/{sha}/pulls links to no PR until they land, so with a
-    # base_ref the queue's own entries are the only source of members; incomplete queue data resolves nothing,
-    # which fails the gate, and every member must hydrate as an open PR.
+    # base_ref the queue's own entries are the only source of members; skip the GraphQL associatedPullRequests
+    # and per-commit REST walk completely when base_ref is set.
     members = None
     if base_ref:
         members = merge_queue_members(repo, base_ref, head_sha, gh_token, api_base, api_request)
         if members is None:
             return []
         pr_numbers = set(members)
+    else:
+        query = """
+        query($owner: String!, $name: String!, $expr: String!) {
+          repository(owner: $owner, name: $name) {
+            object(expression: $expr) {
+              ... on Commit {
+                associatedPullRequests(first: 20) {
+                  nodes {
+                    number
+                    state
+                  }
+                }
+              }
+            }
+          }
+        }
+        """
+        status, data = api_request(
+            f"{api_base}/graphql",
+            gh_token,
+            method="POST",
+            payload={"query": query, "variables": {"owner": owner, "name": name, "expr": head_sha}},
+        )
+        if status == 200 and isinstance(data, dict):
+            nodes = (
+                data.get("data", {})
+                .get("repository", {})
+                .get("object", {})
+                .get("associatedPullRequests", {})
+                .get("nodes", [])
+            )
+            for node in nodes or []:
+                if (
+                    isinstance(node, dict)
+                    and isinstance(node.get("number"), int)
+                    and str(node.get("state", "")).upper() == "OPEN"
+                ):
+                    pr_numbers.add(node["number"])
+
+        # Walk commits in base_sha..head_sha so multi-PR merge_group batches never skip earlier PRs.
+        if rev_list_fn is not None:
+            commit_shas = rev_list_fn(repo_dir, base_sha, head_sha)
+        else:
+            rev_proc = subprocess.run(
+                ["git", "-c", "core.fsmonitor=false", "-C", str(repo_dir), "rev-list", f"{_assert_safe_sha('base', base_sha)}..{_assert_safe_sha('head', head_sha)}"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            commit_shas = [ln.strip() for ln in rev_proc.stdout.splitlines() if ln.strip()]
+
+        for sha in commit_shas:
+            st, items = api_request(f"{api_base}/repos/{repo}/commits/{sha}/pulls", gh_token)
+            if st == 200 and isinstance(items, list):
+                for item in items:
+                    if (
+                        isinstance(item, dict)
+                        and isinstance(item.get("number"), int)
+                        and str(item.get("state", "")).lower() == "open"
+                    ):
+                        pr_numbers.add(item["number"])
 
     # Hydrate every PR via authoritative REST GET /repos/{repo}/pulls/{num} so commits, changed_files,
     # and Bot user.login (with [bot] suffix) are always accurate.
@@ -797,7 +823,7 @@ def resolve_merge_group_prs(
         labels = tuple(lbl["name"] for lbl in pr.get("labels") or [] if isinstance(lbl, dict) and "name" in lbl)
         changed_api = pr.get("changed_files")
         is_draft = bool(pr.get("draft", False))
-        files = tuple(diff_fn(repo_dir, b_sha, h_sha))
+        files = tuple(git_diff_files(repo_dir, b_sha, h_sha, pr_number=num) if diff_fn is git_diff_files else diff_fn(repo_dir, b_sha, h_sha))
         contexts.append(
             PrContext(
                 repo=repo,
@@ -1020,7 +1046,7 @@ def run_self_test() -> int:
 
     # 8. Tier-1 ADR PR requires ## Consequences FIRST.
     adr_no_conseq = evaluate_pr(
-        make_pr(files=(FileDiff(path="docs/adr/022-state.md", additions=5, deletions=1),)),
+        make_pr(files=(FileDiff(path="docs/adr/001-example.md", additions=5, deletions=1),)),
         HygieneConfig(),
         open_lookup,
     )
@@ -1029,7 +1055,7 @@ def run_self_test() -> int:
     adr_wrong_order = evaluate_pr(
         make_pr(
             body="Closes #42\n\n## Summary\n- item\n\n## Consequences\n- Enforces isolation.\n\n## Why\nBecause.\n\n## Verification\n- `cmd` — exit 0\n",
-            files=(FileDiff(path="docs/adr/022-state.md", additions=5, deletions=1),),
+            files=(FileDiff(path="docs/adr/001-example.md", additions=5, deletions=1),),
         ),
         HygieneConfig(),
         open_lookup,
@@ -1039,7 +1065,7 @@ def run_self_test() -> int:
     adr_valid = evaluate_pr(
         make_pr(
             body="Closes #42\n\n## Consequences\n- Enforces strict isolation.\n\n" + valid_body.split("\n\n", 1)[1],
-            files=(FileDiff(path="docs/adr/022-state.md", additions=5, deletions=1),),
+            files=(FileDiff(path="docs/adr/001-example.md", additions=5, deletions=1),),
         ),
         HygieneConfig(),
         open_lookup,
@@ -1079,20 +1105,21 @@ def run_self_test() -> int:
     check_case("public repo passes without issue link", r_pub_ok.passed and r_pub_ok.classification == "checked", str(r_pub_ok))
     r_pub_cross = evaluate_pr(make_pr(body="Refs other-org/private-repo#10\n\n" + pub_body), pub_cfg, open_lookup)
     check_case(
-        "public repo rejects cross-repo ref once (deduped)",
-        sum(1 for c, _ in r_pub_cross.errors if c == "HYGIENE-PUBLIC-SAME-REPO") == 1,
+        "public repo rejects cross-repo ref once without echoing leaked repo name",
+        sum(1 for c, _ in r_pub_cross.errors if c == "HYGIENE-PUBLIC-SAME-REPO") == 1
+        and all("private-repo" not in msg for _, msg in r_pub_cross.errors),
         str(r_pub_cross.errors),
     )
     r_pub_backtick = evaluate_pr(make_pr(body=pub_body.replace("Tightens", "See `other-org/private-repo#99`")), pub_cfg, open_lookup)
     check_case("public repo rejects cross-repo ref inside backticks", any(c == "HYGIENE-PUBLIC-SAME-REPO" for c, _ in r_pub_backtick.errors), str(r_pub_backtick.errors))
-    r_pub_fenced = evaluate_pr(make_pr(body=pub_body + "\n```text\nRefs other-org/private-repo#99\nADR-022 Brief 4\n```\n"), pub_cfg, open_lookup)
+    r_pub_fenced = evaluate_pr(make_pr(body=pub_body + "\n```text\nRefs other-org/private-repo#99\nADR-001 Brief 4\n```\n"), pub_cfg, open_lookup)
     check_case(
         "public repo rejects cross-repo ref and internal planning inside fenced block",
         any(c == "HYGIENE-PUBLIC-SAME-REPO" for c, _ in r_pub_fenced.errors)
         and any(c == "HYGIENE-PUBLIC-INTERNAL-REF" for c, _ in r_pub_fenced.errors),
         str(r_pub_fenced.errors),
     )
-    r_pub_internal = evaluate_pr(make_pr(body=pub_body.replace("Tightens", "Implements ADR-022 and Brief 4")), pub_cfg, open_lookup)
+    r_pub_internal = evaluate_pr(make_pr(body=pub_body.replace("Tightens", "Implements ADR-001 and Brief 4")), pub_cfg, open_lookup)
     check_case("public repo rejects internal planning token", any(c == "HYGIENE-PUBLIC-INTERNAL-REF" for c, _ in r_pub_internal.errors), str(r_pub_internal.errors))
 
     # 11. Bot exemption: allowed on pure Cargo.lock, revoked if human pushes or workflow touched.
@@ -1108,6 +1135,19 @@ def run_self_test() -> int:
         open_lookup,
     )
     check_case("dependabot pure lockfile PR exempted", bot_ok.passed and bot_ok.classification == "bot-exempt", str(bot_ok))
+
+    bot_mq = evaluate_pr(
+        make_pr(
+            body="Bumps rustls.",
+            user_login="dependabot[bot]",
+            user_type="Bot",
+            actor="github-merge-queue[bot]",
+            files=(FileDiff(path="Cargo.lock", additions=200, deletions=180),),
+        ),
+        HygieneConfig(),
+        open_lookup,
+    )
+    check_case("dependabot pure lockfile PR exempted in merge queue", bot_mq.passed and bot_mq.classification == "bot-exempt", str(bot_mq))
 
     bot_human_push = evaluate_pr(
         make_pr(

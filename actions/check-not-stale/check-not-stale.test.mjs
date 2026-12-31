@@ -209,7 +209,7 @@ test("fails closed on GITHUB_SHA mismatch, dead path, empty paths, and HTTPS aut
 
   const missingToken = runAction(runner, {
     GITHUB_ACTIONS: "true",
-    GITHUB_REPOSITORY: "emberdotlink/infra",
+    GITHUB_REPOSITORY: "example-org/iac",
     INPUT_PATHS: DEFAULT_PATHS,
     GITHUB_SHA: sha1,
   });
@@ -218,7 +218,7 @@ test("fails closed on GITHUB_SHA mismatch, dead path, empty paths, and HTTPS aut
 
   const nonHttpsServer = runAction(runner, {
     GITHUB_ACTIONS: "true",
-    GITHUB_REPOSITORY: "emberdotlink/infra",
+    GITHUB_REPOSITORY: "example-org/iac",
     GITHUB_SERVER_URL: "http://example.invalid",
     GH_TOKEN: "ghs_dummy",
     INPUT_PATHS: DEFAULT_PATHS,
