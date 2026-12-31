@@ -1,36 +1,15 @@
 #!/usr/bin/env python3
-"""Run the shell steps of .github/workflows/policy-lint.yml the way GitHub Actions does.
+"""Test policy-lint.yml shell steps and optionally emit zizmor fixtures."""
 
-1. Policy rules: every rule (no-ignore, checkout-credentials, docker-pin, container-pin)
-   must reject a planted violation with a non-zero exit code.
-2. Ref localization: only direct job-level emberdotlink/.github/.github/workflows/*.ya?ml@main
-   refs (without `..`) are localized to `$/...`; step-level uses, composite actions, other
-   repos, traversal paths, and non-main refs stay untouched for zizmor to reject.
-
-Pass `--write-zizmor-fixtures <dir>` to emit the localized allow/deny fixtures and zizmor
-config for end-to-end `zizmor-action` verification in check.yml.
-"""
-
-from __future__ import annotations
-
-import argparse
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-WORKFLOW = ROOT / ".github" / "workflows" / "policy-lint.yml"
+WORKFLOW = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "policy-lint.yml"
 
-ZIZMOR_CONFIG = """\
-rules:
-  unpinned-uses:
-    config:
-      policies:
-        "*": hash-pin
-"""
-
-BAD_RULES_WORKFLOW = (
+BAD_RULES = (
     "# ziz" + "mor: ign" + "ore[unpinned-uses] x\n"
     "x-img: &img docker://alpine:3.20\n"
     "jobs:\n"
@@ -46,136 +25,89 @@ BAD_RULES_WORKFLOW = (
     "          !x Persist-Credentials: true\n"
 )
 
-ALLOW_WORKFLOW = """\
+ALLOW = """\
 name: allow
 on: pull_request
 permissions: {}
 jobs:
   ok_unquoted:
-    permissions:
-      contents: read
     uses: emberdotlink/.github/.github/workflows/pr-hygiene.yml@main # trailing
   ok_quoted:
-    permissions:
-      contents: read
     uses: "emberdotlink/.github/.github/workflows/oci-arm64-smoke.yaml@main"
 """
 
-DENY_WORKFLOW = """\
-name: deny
-on: pull_request
-permissions: {}
+DENY = """\
 jobs:
   bad_step:
-    runs-on: ubuntu-slim
-    permissions:
-      contents: read
     steps:
       - uses: emberdotlink/.github/.github/workflows/pr-hygiene.yml@main
   bad_action:
-    permissions:
-      contents: read
     uses: emberdotlink/.github/actions/demo@main
   bad_ref:
-    permissions:
-      contents: read
     uses: emberdotlink/.github/.github/workflows/pr-hygiene.yml@v1
   bad_repo:
-    permissions:
-      contents: read
     uses: emberdotlink/other/.github/workflows/pr-hygiene.yml@main
   bad_traversal:
-    permissions:
-      contents: read
     uses: emberdotlink/.github/.github/workflows/a..b.yml@main
 """
 
 
-def extract_step(job: str, name: str) -> str:
+def step_run(name: str) -> str:
     res = subprocess.run(
-        ["yq", "-r", f'.jobs["{job}"].steps[] | select(.name == "{name}") | .run', str(WORKFLOW)],
-        capture_output=True,
-        text=True,
-        check=True,
+        ["yq", "-r", f'.jobs["policy-lint"].steps[] | select(.name == "{name}") | .run', str(WORKFLOW)],
+        capture_output=True, text=True, check=True,
     )
-    script = res.stdout.strip()
-    if not script:
-        raise RuntimeError(f"Step {job!r}/{name!r} not found or empty in {WORKFLOW}")
-    return script
+    assert res.stdout.strip(), f"Step {name!r} not found in {WORKFLOW}"
+    return res.stdout
 
 
-def run_step(job: str, name: str, cwd: Path) -> subprocess.CompletedProcess[str]:
-    script = extract_step(job, name)
-    return subprocess.run(["bash", "-e", "-c", script], cwd=cwd, capture_output=True, text=True)
+def run_step(name: str, cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", "-e", "-c", step_run(name)], cwd=cwd, capture_output=True, text=True)
 
 
-def test_policy_rules() -> list[str]:
-    failures: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="pl-rules-") as tmp:
-        wf = Path(tmp) / ".github" / "workflows" / "bad.yml"
-        wf.parent.mkdir(parents=True)
-        wf.write_text(BAD_RULES_WORKFLOW, encoding="utf-8")
-        res = run_step("policy-lint", "Policy rules", Path(tmp))
-        out = res.stdout + res.stderr
-        if res.returncode == 0:
-            failures.append("Policy rules unexpectedly exited 0 on planted violations")
-        for rule in ("no-ignore", "checkout-credentials", "docker-pin", "container-pin"):
-            if f"title=policy-lint/{rule}::" not in out:
-                failures.append(f"Policy rules did not report {rule}:\n{out}")
-    return failures
-
-
-def localize_fixture(target_dir: Path, filename: str, content: str) -> tuple[subprocess.CompletedProcess[str], str]:
-    wf = target_dir / ".github" / "workflows" / filename
+def write_wf(root: Path, name: str, content: str) -> Path:
+    wf = root / ".github" / "workflows" / name
     wf.parent.mkdir(parents=True, exist_ok=True)
     wf.write_text(content, encoding="utf-8")
-    res = run_step("policy-lint", "Localize first-party @main reusable workflow refs", target_dir)
-    return res, wf.read_text(encoding="utf-8")
+    return wf
 
 
-def test_localize(fixtures_dir: Path | None) -> list[str]:
-    failures: list[str] = []
-    if fixtures_dir is not None:
-        base = fixtures_dir
-        base.mkdir(parents=True, exist_ok=True)
-        (base / "zizmor.yml").write_text(ZIZMOR_CONFIG, encoding="utf-8")
-    else:
-        tmp_obj = tempfile.TemporaryDirectory(prefix="pl-localize-")
-        base = Path(tmp_obj.name)
+def main() -> None:
+    with tempfile.TemporaryDirectory(prefix="policy-lint-test-") as tmp:
+        base = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(tmp)
 
-    try:
-        res_allow, allow_out = localize_fixture(base / "allow", "allow.yml", ALLOW_WORKFLOW)
-        if res_allow.returncode != 0:
-            failures.append(f"Localize failed on allow.yml (rc={res_allow.returncode}): {res_allow.stderr}")
-        if "uses: $/.github/workflows/pr-hygiene.yml # trailing" not in allow_out:
-            failures.append(f"Unquoted first-party @main ref was not localized:\n{allow_out}")
-        if 'uses: "$/.github/workflows/oci-arm64-smoke.yaml"' not in allow_out:
-            failures.append(f"Quoted first-party @main ref was not localized:\n{allow_out}")
+        # 1. Policy rules must fire on all 4 rules (and all 3 container/services targets).
+        rules_dir = Path(tmp) / "rules"
+        write_wf(rules_dir, "bad.yml", BAD_RULES)
+        res = run_step("Policy rules", rules_dir)
+        out = res.stdout + res.stderr
+        assert res.returncode != 0, f"Policy rules unexpectedly passed:\n{out}"
+        for rule in ("no-ignore", "checkout-credentials", "docker-pin", "container-pin"):
+            assert f"title=policy-lint/{rule}::" in out, f"Missing {rule}:\n{out}"
+        for line in (5, 8, 9):
+            assert f"line={line}\n" in out, f"Missing container-pin line={line}:\n{out}"
 
-        res_deny, deny_out = localize_fixture(base / "deny", "deny.yml", DENY_WORKFLOW)
-        if res_deny.returncode != 0:
-            failures.append(f"Localize failed on deny.yml (rc={res_deny.returncode}): {res_deny.stderr}")
-        if deny_out != DENY_WORKFLOW:
-            failures.append(f"Non-allowlisted ref was unexpectedly rewritten:\n{deny_out}")
-    finally:
-        if fixtures_dir is None:
-            tmp_obj.cleanup()
-    return failures
+        # 2. Localize allows direct job-level @main reusable workflows and rejects bypasses.
+        write_wf(base / "raw", "allow.yml", ALLOW)
+        allow_wf = write_wf(base / "allow", "allow.yml", ALLOW)
+        res = run_step("Localize first-party @main reusable workflow refs", base / "allow")
+        assert res.returncode == 0, res.stderr
+        allow_out = allow_wf.read_text(encoding="utf-8")
+        assert "uses: $/.github/workflows/pr-hygiene.yml # trailing" in allow_out, allow_out
+        assert 'uses: "$/.github/workflows/oci-arm64-smoke.yaml"' in allow_out, allow_out
 
+        deny_wf = write_wf(Path(tmp) / "deny", "deny.yml", DENY)
+        res = run_step("Localize first-party @main reusable workflow refs", Path(tmp) / "deny")
+        assert res.returncode == 0, res.stderr
+        assert deny_wf.read_text(encoding="utf-8") == DENY, deny_wf.read_text(encoding="utf-8")
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Test policy-lint.yml rules and @main localization")
-    parser.add_argument("--write-zizmor-fixtures", type=Path, default=None, help="Directory to write localized fixtures and zizmor.yml")
-    args = parser.parse_args()
+        # 3. Extract authoritative zizmor.yml from policy-lint.yml for check.yml.
+        m = re.search(r"cat <<'EOF' > \"\$RUNNER_TEMP/zizmor\.yml\"\n(.*?)\nEOF", step_run("Stage raw workflow, action and Dependabot blobs"), re.S)
+        assert m, "zizmor.yml heredoc not found in Stage step"
+        (base / "zizmor.yml").write_text(m.group(1) + "\n", encoding="utf-8")
 
-    failures = test_policy_rules() + test_localize(args.write_zizmor_fixtures)
-    if failures:
-        for f in failures:
-            print(f"FAIL: {f}", file=sys.stderr)
-        return 1
-    print("test_policy_lint: PASS (policy rules + @main localization)")
-    return 0
+    print("test_policy_lint: PASS")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

@@ -1,9 +1,6 @@
 name: policy-lint
 
 # Public org workflow-security and 40-hex SHA pin lint (zizmor + YAML policy checks).
-# Allows direct job-level `@main` refs for first-party reusable workflows in
-# `emberdotlink/.github` (`.github/workflows/<file>.ya?ml@main`); third-party
-# actions, composite actions, and all other refs must stay 40-hex SHA-pinned.
 # Runs on PRs, merge groups, workflow_call, or org rulesets (takes no inputs or event filters).
 on:
   pull_request:

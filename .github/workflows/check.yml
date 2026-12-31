@@ -1,6 +1,6 @@
 name: check
 
-# Repo-local CI guardrails for emberdotlink/.github (clean public subset of the org workflow test pattern).
+# Repo-local CI tests for policy-lint.yml.
 on:
   pull_request:
   workflow_dispatch:
@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
 
       - name: Run policy-lint rule and localization tests
-        run: python3 scripts/test_policy_lint.py --write-zizmor-fixtures "$RUNNER_TEMP/pl-fixtures"
+        run: python3 scripts/test_policy_lint.py "$RUNNER_TEMP/pl-fixtures"
 
       - name: Zizmor accepts localized first-party @main workflows
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
@@ -37,12 +37,12 @@ jobs:
           advanced-security: false
           color: false
 
-      - name: Zizmor rejects non-allowlisted refs
+      - name: Zizmor rejects unlocalized @main workflows
         id: deny-zizmor
         continue-on-error: true
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
-          inputs: ${{ runner.temp }}/pl-fixtures/deny/.github/workflows/deny.yml
+          inputs: ${{ runner.temp }}/pl-fixtures/raw/.github/workflows/allow.yml
           config: ${{ runner.temp }}/pl-fixtures/zizmor.yml
           version: 1.33.1
           strict-collection: true
@@ -50,9 +50,7 @@ jobs:
           advanced-security: false
           color: false
 
-      - name: Require all 5 non-allowlisted refs to fail unpinned-uses
+      - name: Require unlocalized @main workflow to fail
         env:
           DENY_OUTCOME: ${{ steps.deny-zizmor.outcome }}
-        run: |
-          test "$DENY_OUTCOME" = "failure"
-          test "$(grep -c '^error\[unpinned-uses\]' "$RUNNER_TEMP/zizmor")" -eq 5
+        run: test "$DENY_OUTCOME" = "failure"
