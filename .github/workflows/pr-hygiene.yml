@@ -33,19 +33,21 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Checkout canonical pr_hygiene.py from emberdotlink/.github
+      # Anonymous HTTPS fetch avoids sending a caller's repo-scoped GITHUB_TOKEN
+      # (which GitHub rejects with 403/404 on cross-repo checkouts even for public repos).
+      - name: Fetch canonical pr_hygiene.py from emberdotlink/.github
         id: canonical-script
         if: >-
           github.repository != 'emberdotlink/.github' ||
           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != 'emberdotlink/.github')
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: emberdotlink/.github
-          ref: main
-          path: pr-hygiene-tooling
-          sparse-checkout: scripts/pr_hygiene.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          rm -rf pr-hygiene-tooling
+          git clone --quiet --depth 1 --branch main --filter=blob:none --no-checkout \
+            https://github.com/emberdotlink/.github.git pr-hygiene-tooling
+          git -C pr-hygiene-tooling checkout --quiet main -- scripts/pr_hygiene.py
 
       - name: Enforce PR Hygiene
         env:
@@ -56,7 +58,7 @@ jobs:
           set -euo pipefail
           if [ "$CANONICAL_OUTCOME" != "skipped" ]; then
             script=pr-hygiene-tooling/scripts/pr_hygiene.py
-            test -f "$script" || { echo "::error title=PR Hygiene Gate Failed::Canonical $script missing after checkout"; exit 2; }
+            test -f "$script" || { echo "::error title=PR Hygiene Gate Failed::Canonical $script missing after fetch"; exit 2; }
           else
             script=target-repo/scripts/pr_hygiene.py
           fi
