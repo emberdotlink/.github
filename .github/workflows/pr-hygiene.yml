@@ -4,14 +4,14 @@ name: pr-hygiene
 # validation of every issue link a PR chooses to include. A PR needs no issue link.
 #
 # Called via `workflow_call` at `@main` from public repo `.github/workflows/pr-hygiene.yml`
-# callers (so `pull_request: [opened, edited, synchronize, reopened, labeled, ready_for_review]`
-# re-runs automatically on PR body/label edits and `gh run view --log-failed` works natively),
-# using only the read-only GITHUB_TOKEN (zero secrets, fork-PR safe) and enforcing same-repo
-# issue references only.
+# callers triggering on `pull_request` (`opened`, `edited`, `synchronize`, `reopened`,
+# `labeled`, `unlabeled`, `ready_for_review`) and `merge_group`, with job permissions
+# `contents: read`, `pull-requests: read`, `issues: read`. Uses only the read-only
+# GITHUB_TOKEN (zero secrets, fork-PR safe) and enforces same-repo issue references only.
 on:
   workflow_call:
   pull_request:
-    types: [opened, edited, synchronize, reopened, labeled, ready_for_review]
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled, ready_for_review]
   merge_group:
 
 permissions: {}
@@ -952,7 +952,14 @@ jobs:
                   return
 
               def md_cell(text: str) -> str:
-                  return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+                  return (
+                      text.replace("\\", "\\\\")
+                      .replace("|", "\\|")
+                      .replace("<", "&lt;")
+                      .replace(">", "&gt;")
+                      .replace("\r", " ")
+                      .replace("\n", " ")
+                  )
 
               all_passed = all(o.passed for o in outcomes)
               lines = [f"### PR Hygiene Gate — {'PASS' if all_passed else 'FAIL'}", ""]
@@ -1405,15 +1412,15 @@ jobs:
                       fail_outcome = CheckOutcome(
                           passed=False,
                           classification="failed",
-                          errors=[("HYGIENE-BODY-HEADINGS", "Missing ## Why | fix it")],
+                          errors=[("HYGIENE-BODY-HEADINGS", r"Missing ## Why \| <script> | fix it")],
                           metrics={"pr_number": 111},
                       )
                       write_summary([fail_outcome])
                       summary_text = summary_file.read_text(encoding="utf-8")
                       check_case(
-                          "step summary renders Markdown table with escaped pipe on failure",
+                          "step summary renders Markdown table with escaped backslash, pipe, and HTML on failure",
                           "### PR Hygiene Gate — FAIL" in summary_text
-                          and "| #111 | `HYGIENE-BODY-HEADINGS` | Missing ## Why \\| fix it |" in summary_text
+                          and r"| #111 | `HYGIENE-BODY-HEADINGS` | Missing ## Why \\\| &lt;script&gt; \| fix it |" in summary_text
                           and "```json" not in summary_text,
                           summary_text,
                       )
