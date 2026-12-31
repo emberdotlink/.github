@@ -1412,17 +1412,33 @@ jobs:
                       fail_outcome = CheckOutcome(
                           passed=False,
                           classification="failed",
-                          errors=[("HYGIENE-BODY-HEADINGS", r"Missing ## Why \| <script> | fix it")],
+                          errors=[("HYGIENE-BODY-HEADINGS", "Missing ## Why \\| <script> | fix\r\nit")],
                           metrics={"pr_number": 111},
                       )
                       write_summary([fail_outcome])
                       summary_text = summary_file.read_text(encoding="utf-8")
                       check_case(
-                          "step summary renders Markdown table with escaped backslash, pipe, and HTML on failure",
+                          "step summary renders Markdown table with escaped backslash, pipe, HTML, and CR/LF on failure",
                           "### PR Hygiene Gate — FAIL" in summary_text
-                          and r"| #111 | `HYGIENE-BODY-HEADINGS` | Missing ## Why \\\| &lt;script&gt; \| fix it |" in summary_text
+                          and r"| #111 | `HYGIENE-BODY-HEADINGS` | Missing ## Why \\\| &lt;script&gt; \| fix  it |" in summary_text
                           and "```json" not in summary_text,
                           summary_text,
+                      )
+                      pass_file = Path(tmp) / "summary-pass.md"
+                      os.environ["GITHUB_STEP_SUMMARY"] = str(pass_file)
+                      write_summary([
+                          CheckOutcome(
+                              passed=True,
+                              classification="checked",
+                              metrics={"pr_number": 112, "changed_files": 2, "gross_lines": 18},
+                          )
+                      ])
+                      pass_text = pass_file.read_text(encoding="utf-8")
+                      check_case(
+                          "step summary renders PASS bullet summary on success",
+                          "### PR Hygiene Gate — PASS" in pass_text
+                          and "- PR #112: `checked` (2 files, 18 changed lines)" in pass_text,
+                          pass_text,
                       )
                   finally:
                       if old_summary is None:
