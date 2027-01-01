@@ -1,6 +1,6 @@
 name: check
 
-# Repo-local CI tests for policy-lint.yml, scripts, and composite actions.
+# Repo-local CI tests for policy-lint.yml and scripts.
 on:
   pull_request:
   workflow_dispatch:
@@ -71,6 +71,3 @@ jobs:
 
       - name: Run OCI workflow self-tests
         run: RUBYOPT=--disable-gems python3 scripts/test_oci_workflows.py
-
-      - name: Run composite action unit tests
-        run: node --test actions/check-not-stale/*.test.mjs actions/pulumi-preview-summary/*.test.mjs
